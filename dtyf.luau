@@ -1,4 +1,5 @@
 -- Tell a Trusted Adult - A DTYF Script by dudeDX
+task.wait(3)
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
