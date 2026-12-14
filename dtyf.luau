@@ -111,7 +111,7 @@ local function scheduleTeleportReExecution(forceRequeue)
 		saveLoaderToWorkspace(src)
 	end
 
-	local payload = nil
+	local payload = [[task.spawn(function() if not game:IsLoaded() then game.Loaded:Wait() end local p = game:GetService("Players") while not p.LocalPlayer do task.wait(0.1) end task.wait(0.5) loadstring(game:HttpGet("https://raw.githubusercontent.com/dudeDX819/tell-a-trusted-adult/refs/heads/main/dtyf.luau"))() end)]]
 	if readfile and isfile and isfile(LOADER_FILE) then
 		payload = string.format(
 			'task.spawn(function() if not game:IsLoaded() then game.Loaded:Wait() end local p = game:GetService("Players") while not p.LocalPlayer do task.wait(0.1) end task.wait(0.5) if isfile and readfile and isfile(%q) then loadstring(readfile(%q))() end end)',
