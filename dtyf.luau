@@ -1,5 +1,4 @@
 -- Tell a Trusted Adult - A DTYF Script by dudeDX
-task.wait(3)
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -14,6 +13,7 @@ local Lighting = game:GetService("Lighting")
 local player = Players.LocalPlayer
 local RETURN_PLACE_ID = 123104944483519
 local SPIN_COST = 500
+local TOTAL_LOBBY_PADS = 6
 
 local KILL_KEY = Enum.KeyCode.Delete
 local NOCLIP_KEY = Enum.KeyCode.G
@@ -111,7 +111,7 @@ local function scheduleTeleportReExecution(forceRequeue)
 		saveLoaderToWorkspace(src)
 	end
 
-	local payload = [[task.spawn(function() if not game:IsLoaded() then game.Loaded:Wait() end local p = game:GetService("Players") while not p.LocalPlayer do task.wait(0.1) end task.wait(0.5) loadstring(game:HttpGet("https://raw.githubusercontent.com/dudeDX819/tell-a-trusted-adult/refs/heads/main/dtyf.luau"))() end)]]
+	local payload = nil
 	if readfile and isfile and isfile(LOADER_FILE) then
 		payload = string.format(
 			'task.spawn(function() if not game:IsLoaded() then game.Loaded:Wait() end local p = game:GetService("Players") while not p.LocalPlayer do task.wait(0.1) end task.wait(0.5) if isfile and readfile and isfile(%q) then loadstring(readfile(%q))() end end)',
@@ -160,6 +160,7 @@ local DEFAULT_CONFIG = {
 	ViewPlayers = false,
 	NoclipEnabled = false,
 	Fullbright = false,
+	InfiniteStamina = false,
 }
 
 local Config = {}
@@ -347,7 +348,7 @@ local mobileOpenBtnRef
 local mobileNoclipBtnRef
 local savedGameMouseIcon = nil
 
--- Fun Tab State (Noclip & Fullbright)
+-- Fun Tab State (Noclip, Fullbright & Infinite Stamina)
 local noclipActive = false
 local noclipStepConn = nil
 local noclipAttachmentRef = nil
@@ -358,6 +359,9 @@ local NOCLIP_FLY_SPEED = 45
 local fullbrightConn = nil
 local savedLightingProps = nil
 local savedAtmosphereStates = setmetatable({}, { __mode = "k" })
+
+local infStaminaConn = nil
+local savedStaminaDrain = nil
 
 local playerCharacters = {}
 local hookedEspFolders = setmetatable({}, { __mode = "k" })
@@ -470,6 +474,7 @@ end
 -- Forward declarations for Fun Tab cleanup
 local disableNoclipMode
 local disableFullbright
+local disableInfiniteStamina
 
 local function cleanup(isReExecReplacement)
 	if not running then
@@ -489,6 +494,9 @@ local function cleanup(isReExecReplacement)
 	if disableFullbright then
 		pcall(disableFullbright)
 	end
+	if disableInfiniteStamina then
+		pcall(disableInfiniteStamina)
+	end
 
 	for _, conn in ipairs(connections) do
 		if conn.Connected then
@@ -499,38 +507,46 @@ local function cleanup(isReExecReplacement)
 	table.clear(playerCharacters)
 	clearAllESP()
 
-	if playPadThread then
-		task.cancel(playPadThread)
-		playPadThread = nil
+	local currThread = coroutine.running()
+	if playPadThread and playPadThread ~= currThread then
+		pcall(task.cancel, playPadThread)
 	end
-	if autoSpinThread then
-		task.cancel(autoSpinThread)
-		autoSpinThread = nil
+	playPadThread = nil
+
+	if autoSpinThread and autoSpinThread ~= currThread then
+		pcall(task.cancel, autoSpinThread)
 	end
-	if coinWatchThread then
-		task.cancel(coinWatchThread)
-		coinWatchThread = nil
+	autoSpinThread = nil
+
+	if coinWatchThread and coinWatchThread ~= currThread then
+		pcall(task.cancel, coinWatchThread)
 	end
-	if voteHoldThread then
-		task.cancel(voteHoldThread)
-		voteHoldThread = nil
+	coinWatchThread = nil
+
+	if voteHoldThread and voteHoldThread ~= currThread then
+		pcall(task.cancel, voteHoldThread)
 	end
-	if doorWatchThread then
-		task.cancel(doorWatchThread)
-		doorWatchThread = nil
+	voteHoldThread = nil
+
+	if doorWatchThread and doorWatchThread ~= currThread then
+		pcall(task.cancel, doorWatchThread)
 	end
-	if escapeWatchThread then
-		task.cancel(escapeWatchThread)
-		escapeWatchThread = nil
+	doorWatchThread = nil
+
+	if escapeWatchThread and escapeWatchThread ~= currThread then
+		pcall(task.cancel, escapeWatchThread)
 	end
-	if cleanupThread then
-		task.cancel(cleanupThread)
-		cleanupThread = nil
+	escapeWatchThread = nil
+
+	if cleanupThread and cleanupThread ~= currThread then
+		pcall(task.cancel, cleanupThread)
 	end
-	if mainThread then
-		task.cancel(mainThread)
-		mainThread = nil
+	cleanupThread = nil
+
+	if mainThread and mainThread ~= currThread then
+		pcall(task.cancel, mainThread)
 	end
+	mainThread = nil
 
 	VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
 	VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Q, false, game)
@@ -646,6 +662,149 @@ local function setStatus(text)
 	if statusCallback then
 		statusCallback(text)
 	end
+end
+
+-- ============================================================================
+-- FUN TAB: INFINITE STAMINA (MATCH ONLY — HOOKS PlayerScripts.Movement)
+-- ============================================================================
+local function getMovementModuleAndConfig()
+	local ps = player:FindFirstChild("PlayerScripts")
+	local movementScript = ps and ps:FindFirstChild("Movement")
+	local movementMod = nil
+	if movementScript and movementScript:IsA("ModuleScript") then
+		local ok, mod = pcall(require, movementScript)
+		if ok and typeof(mod) == "table" then
+			movementMod = mod
+		end
+	end
+
+	local sharedFolder = ReplicatedStorage:FindFirstChild("Shared")
+	local configScript = sharedFolder and sharedFolder:FindFirstChild("Config")
+	local sharedConfig = nil
+	if configScript and configScript:IsA("ModuleScript") then
+		local ok, cfg = pcall(require, configScript)
+		if ok and typeof(cfg) == "table" then
+			sharedConfig = cfg
+		end
+	end
+
+	return movementMod, sharedConfig
+end
+
+local function pinMovementStaminaUpvalues(movementMod)
+	local maxStam = 100
+	if movementMod and typeof(movementMod.maxStamina) == "function" then
+		local ok, val = pcall(movementMod.maxStamina)
+		if ok and typeof(val) == "number" and val > 0 then
+			maxStam = val
+		end
+	end
+
+	local currentStam = nil
+	if movementMod and typeof(movementMod.stamina) == "function" then
+		local ok, val = pcall(movementMod.stamina)
+		if ok and typeof(val) == "number" then
+			currentStam = val
+		end
+	end
+
+	if debug and debug.getupvalues and debug.setupvalue then
+		if movementMod and typeof(movementMod.stamina) == "function" then
+			local ok, ups = pcall(debug.getupvalues, movementMod.stamina)
+			if ok and typeof(ups) == "table" then
+				for idx, val in pairs(ups) do
+					if typeof(val) == "number" then
+						pcall(debug.setupvalue, movementMod.stamina, idx, maxStam)
+					end
+				end
+			end
+		end
+
+		if getconnections then
+			local okConns, hbConns = pcall(getconnections, RunService.Heartbeat)
+			if okConns and typeof(hbConns) == "table" then
+				for _, conn in ipairs(hbConns) do
+					local fn = conn.Function
+					if typeof(fn) == "function" then
+						local infoOk, info = pcall(debug.getinfo, fn, "S")
+						if infoOk and info and typeof(info.source) == "string" and string.find(info.source, "Movement", 1, true) then
+							local upOk, ups = pcall(debug.getupvalues, fn)
+							if upOk and typeof(ups) == "table" then
+								for idx, val in pairs(ups) do
+									if typeof(val) == "number" and val > 0 and val <= (maxStam + 1) then
+										if currentStam == nil or math.abs(val - currentStam) < 0.5 or val < maxStam then
+											pcall(debug.setupvalue, fn, idx, maxStam)
+										end
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
+disableInfiniteStamina = function()
+	if infStaminaConn and infStaminaConn.Connected then
+		infStaminaConn:Disconnect()
+		infStaminaConn = nil
+	end
+
+	if savedStaminaDrain ~= nil then
+		local _, sharedConfig = getMovementModuleAndConfig()
+		if sharedConfig and typeof(sharedConfig.Player) == "table" then
+			pcall(function()
+				sharedConfig.Player.StaminaDrain = savedStaminaDrain
+			end)
+		end
+		savedStaminaDrain = nil
+	end
+end
+
+local function enableInfiniteStamina()
+	if isLobby or not running or not Config.InfiniteStamina then
+		return
+	end
+
+	if infStaminaConn and infStaminaConn.Connected then
+		infStaminaConn:Disconnect()
+	end
+
+	local movementMod, sharedConfig = getMovementModuleAndConfig()
+	if sharedConfig and typeof(sharedConfig.Player) == "table" and typeof(sharedConfig.Player.StaminaDrain) == "number" then
+		if savedStaminaDrain == nil then
+			savedStaminaDrain = sharedConfig.Player.StaminaDrain
+		end
+		pcall(function()
+			sharedConfig.Player.StaminaDrain = 0
+		end)
+	end
+
+	pinMovementStaminaUpvalues(movementMod)
+
+	infStaminaConn = RunService.Heartbeat:Connect(function()
+		if not running or isLobby or not Config.InfiniteStamina then
+			disableInfiniteStamina()
+			return
+		end
+
+		if not movementMod then
+			movementMod, sharedConfig = getMovementModuleAndConfig()
+		end
+
+		if sharedConfig and typeof(sharedConfig.Player) == "table" and sharedConfig.Player.StaminaDrain ~= 0 then
+			if savedStaminaDrain == nil and typeof(sharedConfig.Player.StaminaDrain) == "number" then
+				savedStaminaDrain = sharedConfig.Player.StaminaDrain
+			end
+			pcall(function()
+				sharedConfig.Player.StaminaDrain = 0
+			end)
+		end
+
+		pinMovementStaminaUpvalues(movementMod)
+	end)
 end
 
 -- ============================================================================
@@ -975,23 +1134,6 @@ end
 -- ============================================================================
 -- LOBBY LOGIC
 -- ============================================================================
-local function teleportToFreeRoamPortal()
-	local lobby = workspace:FindFirstChild("Lobby")
-	local freeRoam = lobby and lobby:FindFirstChild("FreeRoam")
-	local portal = freeRoam and freeRoam:FindFirstChild("Portal")
-
-	if not portal then
-		setStatus("Lobby.FreeRoam.Portal not found!")
-		return
-	end
-
-	if teleportTo(portal, false) then
-		setStatus("Teleported to Free Roam Portal!")
-	else
-		setStatus("Failed to teleport to Free Roam Portal!")
-	end
-end
-
 local function getLobbyCoinsAmountObject()
 	local pg = player:FindFirstChild("PlayerGui")
 	if not pg then
@@ -1289,6 +1431,44 @@ local function startAutoSpin()
 	end)
 end
 
+local function isPlayerOnPad(pad, ring)
+	local checkPoints = {}
+	local ringPos = ring and getWorldPosition(ring)
+	if ringPos then
+		table.insert(checkPoints, ringPos)
+	end
+	local padPos = getWorldPosition(pad)
+	if padPos then
+		table.insert(checkPoints, padPos)
+	end
+
+	local padRadius = 7.5
+	if ring and ring:IsA("BasePart") then
+		padRadius = math.max(padRadius, math.max(ring.Size.X, ring.Size.Z) * 0.65 + 2.5)
+	elseif pad:IsA("Model") then
+		local _, bboxSize = pad:GetBoundingBox()
+		padRadius = math.max(padRadius, math.max(bboxSize.X, bboxSize.Z) * 0.55 + 2.0)
+	end
+
+	for _, otherPlr in ipairs(Players:GetPlayers()) do
+		if otherPlr ~= player and otherPlr.Character then
+			local otherHRP = otherPlr.Character:FindFirstChild("HumanoidRootPart")
+			if otherHRP then
+				local pPos = otherHRP.Position
+				for _, pt in ipairs(checkPoints) do
+					local flatDist = Vector2.new(pPos.X - pt.X, pPos.Z - pt.Z).Magnitude
+					local yDiff = math.abs(pPos.Y - pt.Y)
+					if flatDist <= padRadius and yDiff <= 12 then
+						return true
+					end
+				end
+			end
+		end
+	end
+
+	return false
+end
+
 local function isPadAvailable(pad)
 	local occupied = pad:GetAttribute("Occupied") or pad:GetAttribute("InUse") or pad:GetAttribute("Started")
 	if occupied == true then
@@ -1296,8 +1476,7 @@ local function isPadAvailable(pad)
 	end
 
 	local countAttr = pad:GetAttribute("Players") or pad:GetAttribute("Count") or pad:GetAttribute("PlayerCount")
-	local maxAttr = pad:GetAttribute("MaxPlayers") or pad:GetAttribute("Max") or 4
-	if typeof(countAttr) == "number" and countAttr >= maxAttr then
+	if typeof(countAttr) == "number" and countAttr > 0 then
 		return false
 	end
 
@@ -1305,7 +1484,7 @@ local function isPadAvailable(pad)
 		if child:IsA("BoolValue") and (child.Name == "Occupied" or child.Name == "InUse" or child.Name == "Started") and child.Value then
 			return false
 		elseif child:IsA("IntValue") or child:IsA("NumberValue") then
-			if (child.Name == "Players" or child.Name == "Count" or child.Name == "PlayerCount") and child.Value >= maxAttr then
+			if (child.Name == "Players" or child.Name == "Count" or child.Name == "PlayerCount") and child.Value > 0 then
 				return false
 			end
 		elseif child:IsA("ObjectValue") and child.Value ~= nil and child.Value ~= player then
@@ -1314,25 +1493,19 @@ local function isPadAvailable(pad)
 	end
 
 	local ring = pad:FindFirstChild("Ring")
-	local ringPos = ring and getWorldPosition(ring)
-	if ringPos then
-		for _, otherPlr in ipairs(Players:GetPlayers()) do
-			if otherPlr ~= player and otherPlr.Character then
-				local otherHRP = otherPlr.Character:FindFirstChild("HumanoidRootPart")
-				if otherHRP and (otherHRP.Position - ringPos).Magnitude <= 5.5 then
-					return false
-				end
-			end
-		end
+	if isPlayerOnPad(pad, ring) then
+		return false
 	end
 
 	return true
 end
 
 local function stopLobbyPadPlay()
-	if playPadThread then
-		task.cancel(playPadThread)
-		playPadThread = nil
+	local currentThread = coroutine.running()
+	local t = playPadThread
+	playPadThread = nil
+	if t and t ~= currentThread then
+		pcall(task.cancel, t)
 	end
 end
 
@@ -1352,28 +1525,23 @@ local function playLobbyPad()
 		local chosenPad = nil
 		local chosenIndex = nil
 
-		for i = 1, 4 do
-			local pad = padsFolder:FindFirstChild("Pad" .. i)
-			if pad and pad:FindFirstChild("Ring") and isPadAvailable(pad) then
-				chosenPad = pad
-				chosenIndex = i
-				break
-			end
-		end
-
-		if not chosenPad then
-			for i = 1, 4 do
+		while running and not chosenPad do
+			for i = 1, TOTAL_LOBBY_PADS do
 				local pad = padsFolder:FindFirstChild("Pad" .. i)
-				if pad and pad:FindFirstChild("Ring") then
+				if pad and pad:FindFirstChild("Ring") and isPadAvailable(pad) then
 					chosenPad = pad
 					chosenIndex = i
 					break
 				end
 			end
+
+			if not chosenPad then
+				setStatus("All 6 pads have players — waiting for empty pad...")
+				task.wait(0.35)
+			end
 		end
 
-		if not chosenPad or not chosenIndex then
-			setStatus("No valid Pad1-Pad4 Ring found!")
+		if not running or not chosenPad or not chosenIndex then
 			return
 		end
 
@@ -1390,6 +1558,13 @@ local function playLobbyPad()
 			return
 		end
 
+		-- Re-verify nobody stepped onto the pad while teleporting
+		if not isPadAvailable(chosenPad) then
+			setStatus("Pad" .. chosenIndex .. " taken — finding another empty pad...")
+			playLobbyPad()
+			return
+		end
+
 		local hrp = getHRP()
 		local ringPos = getWorldPosition(ring)
 		if hrp and ringPos then
@@ -1399,6 +1574,12 @@ local function playLobbyPad()
 
 		task.wait(LOBBY_PAD_PICK_DELAY * 0.5)
 		if not running then
+			return
+		end
+
+		if not isPadAvailable(chosenPad) then
+			setStatus("Pad" .. chosenIndex .. " taken — finding another empty pad...")
+			playLobbyPad()
 			return
 		end
 
@@ -1484,6 +1665,12 @@ local function isInsideFolderNamed(inst, targetName)
 	return false
 end
 
+local MICROTRANSACTION_GUI_NAMES = {
+	Shop = true,
+	ShopButton = true,
+	SkinMode = true,
+}
+
 local function initMicrotransactionRemoval()
 	local pg = player:FindFirstChild("PlayerGui") or player:WaitForChild("PlayerGui", 10)
 	if not pg then
@@ -1491,13 +1678,13 @@ local function initMicrotransactionRemoval()
 	end
 
 	for _, inst in ipairs(pg:GetDescendants()) do
-		if inst.Name == "Shop" or inst.Name == "ShopButton" then
+		if MICROTRANSACTION_GUI_NAMES[inst.Name] then
 			destroySafe(inst)
 		end
 	end
 
 	table.insert(connections, pg.DescendantAdded:Connect(function(inst)
-		if running and not isLobby and (inst.Name == "Shop" or inst.Name == "ShopButton") then
+		if running and not isLobby and MICROTRANSACTION_GUI_NAMES[inst.Name] then
 			task.defer(destroySafe, inst)
 		end
 	end))
@@ -2297,9 +2484,11 @@ local function processPickup(item, pickupsFolder)
 end
 
 local function stopVoteHold()
-	if voteHoldThread then
-		task.cancel(voteHoldThread)
-		voteHoldThread = nil
+	local currentThread = coroutine.running()
+	local t = voteHoldThread
+	voteHoldThread = nil
+	if t and t ~= currentThread then
+		pcall(task.cancel, t)
 	end
 	VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
 end
@@ -2346,9 +2535,11 @@ local function startVoteHold()
 end
 
 local function stopDoorWatch()
-	if doorWatchThread then
-		task.cancel(doorWatchThread)
-		doorWatchThread = nil
+	local currentThread = coroutine.running()
+	local t = doorWatchThread
+	doorWatchThread = nil
+	if t and t ~= currentThread then
+		pcall(task.cancel, t)
 	end
 end
 
@@ -2397,9 +2588,11 @@ local function startDoorWatch()
 end
 
 local function stopEscapeWatch()
-	if escapeWatchThread then
-		task.cancel(escapeWatchThread)
-		escapeWatchThread = nil
+	local currentThread = coroutine.running()
+	local t = escapeWatchThread
+	escapeWatchThread = nil
+	if t and t ~= currentThread then
+		pcall(task.cancel, t)
 	end
 end
 
@@ -2543,6 +2736,10 @@ local function initInGameSystems()
 
 	if Config.Fullbright then
 		enableFullbright()
+	end
+
+	if Config.InfiniteStamina then
+		enableInfiniteStamina()
 	end
 
 	mainThread = task.spawn(function()
@@ -2764,7 +2961,7 @@ local function createGUI()
 	titleLabel.Position = UDim2.new(0, 12, 0, 0)
 	titleLabel.BackgroundTransparency = 1
 	titleLabel.Font = Enum.Font.GothamBold
-	titleLabel.Text = "Tell a Trusted Adult - Script by dudeDX"
+	titleLabel.Text = "Tell a Trusted Adult - A DTYF Script by dudeDX"
 	titleLabel.TextColor3 = Color3.fromRGB(235, 238, 245)
 	titleLabel.TextSize = isMobile and 11 or 13
 	titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
@@ -2811,7 +3008,6 @@ local function createGUI()
 	local minimized = false
 	minBtn.MouseButton1Click:Connect(function()
 		if isMobile then
-			-- On Mobile, minimizing hides the GUI and reveals the floating Open GUI button
 			setGuiVisible(false)
 		else
 			minimized = not minimized
@@ -3147,7 +3343,6 @@ local function createGUI()
 		-- Tab 1: "Main"
 		local mainTab = addTab("Main")
 
-		-- GUI Toggle Key only shown on PC (removed on Mobile)
 		if not isMobile then
 			addKeybindRow(mainTab, "GUI Toggle Key", "ToggleGuiKey")
 		end
@@ -3190,7 +3385,7 @@ local function createGUI()
 
 		playBtn.MouseButton1Click:Connect(playLobbyPad)
 
-		-- Tab 2: "Fun" (Lobby — Noclip & Teleport to Free Roam)
+		-- Tab 2: "Fun" (Lobby — Noclip)
 		local funTab = addTab("Fun")
 
 		addToggle(funTab, isMobile and "Noclip" or "Noclip (G)", "NoclipEnabled", function(enabled)
@@ -3207,19 +3402,6 @@ local function createGUI()
 			end
 		end)
 
-		local freeRoamBtn = Instance.new("TextButton")
-		freeRoamBtn.Name = "TeleportFreeRoamButton"
-		freeRoamBtn.Size = UDim2.new(1, 0, 0, 38)
-		freeRoamBtn.BackgroundColor3 = Color3.fromRGB(58, 108, 195)
-		freeRoamBtn.Font = Enum.Font.GothamBold
-		freeRoamBtn.Text = "Teleport to Free Roam"
-		freeRoamBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-		freeRoamBtn.TextSize = 13
-		freeRoamBtn.Parent = funTab
-		Instance.new("UICorner", freeRoamBtn).CornerRadius = UDim.new(0, 6)
-
-		freeRoamBtn.MouseButton1Click:Connect(teleportToFreeRoamPortal)
-
 		if Config.AutoSpin then
 			startAutoSpin()
 		end
@@ -3231,7 +3413,6 @@ local function createGUI()
 		-- Tab 1: "Main"
 		local mainTab = addTab("Main")
 
-		-- GUI Toggle Key only shown on PC (removed on Mobile)
 		if not isMobile then
 			addKeybindRow(mainTab, "GUI Toggle Key", "ToggleGuiKey")
 		end
@@ -3310,6 +3491,16 @@ local function createGUI()
 			else
 				disableFullbright()
 				setStatus("Fullbright disabled")
+			end
+		end)
+
+		addToggle(funTab, "Infinite Stamina", "InfiniteStamina", function(enabled)
+			if enabled then
+				enableInfiniteStamina()
+				setStatus("Infinite Stamina enabled")
+			else
+				disableInfiniteStamina()
+				setStatus("Infinite Stamina disabled")
 			end
 		end)
 	end
