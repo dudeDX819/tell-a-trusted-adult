@@ -313,17 +313,21 @@ end
 
 local isLobby = detectIsLobby()
 
--- Timing Constants
+-- ============================================================================
+-- TIMING CONSTANTS (TUNED FAST AUTO PLAY)
+-- ============================================================================
 local LOBBY_PAD_PICK_DELAY = 0.85
-local HOLD_E_SECONDS = 0.6
-local BETWEEN_ITEMS = 0.08
-local POST_PICKUP_DELAY = 0.05
-local PRE_INTERACT_WAIT = 0.25
-local DROP_SETTLE_DELAY = 0.25
-local POST_DROP_SETTLE = 0.12
-local DROP_CONFIRM_TIMEOUT = 0.65
-local NEAR_FLOOR_DISTANCE = 15
+local PRE_INTERACT_WAIT = 0.05     -- Replication settle after teleporting to item
+local HOLD_E_SECONDS = 0.14        -- Fallback hold if fireproximityprompt isn't used
+local POST_PICKUP_DELAY = 0.01     -- Delay after pickup confirmed before teleporting to lift
+local DROP_SETTLE_DELAY = 0.15     -- Max frame-polled settle at back of lift floor before firing Drop
+local POST_DROP_SETTLE = 0.015     -- Settle after drop confirmed before next item
+local DROP_CONFIRM_TIMEOUT = 0.18  -- Max wait for server to register dropped item
+local BETWEEN_ITEMS = 0.01         -- Loop breather between items
+local NEAR_FLOOR_DISTANCE = 18     -- Radius around lift floor considered "collected"
 local DOOR_MOVE_THRESHOLD = 0.5
+local BACK_OF_LIFT_RATIO = 0.34    -- How far back from floor center toward rear wall
+local DOWN_WALL_STANDOFF = 2.0     -- Studs pulled inward toward lift floor so player never clips into wall
 local CLEANUP_INTERVAL = 0.2
 
 -- Runtime State
@@ -332,6 +336,7 @@ local running = true
 local guiVisible = true
 local bindingToggleKey = false
 local handlingResults = false
+local dropCounter = 0
 local connections = {}
 local mainThread
 local voteHoldThread
@@ -597,6 +602,9 @@ local function getHRP()
 end
 
 local function getWorldCFrame(inst)
+	if not inst then
+		return nil
+	end
 	if inst:IsA("BasePart") then
 		return inst.CFrame
 	end
@@ -613,6 +621,9 @@ local function getWorldCFrame(inst)
 end
 
 local function getWorldPosition(inst)
+	if not inst then
+		return nil
+	end
 	if inst:IsA("Model") then
 		return inst:GetBoundingBox().Position
 	end
@@ -641,21 +652,27 @@ local function lookAt(targetPos)
 	end
 end
 
-local function teleportTo(target, shouldLookAt)
+local function teleportToPos(targetPos, lookTargetPos)
 	local hrp = getHRP()
-	local targetPos = getWorldPosition(target)
 	if not hrp or not targetPos then
 		return false
 	end
 
-	local pos = targetPos + Vector3.new(0, 3, 0)
-	hrp.CFrame = CFrame.new(pos)
+	hrp.CFrame = CFrame.new(targetPos + Vector3.new(0, 2.6, 0))
 	hrp.AssemblyLinearVelocity = Vector3.zero
-	if shouldLookAt ~= false then
+	if lookTargetPos then
 		RunService.Heartbeat:Wait()
-		lookAt(targetPos)
+		lookAt(lookTargetPos)
 	end
 	return true
+end
+
+local function teleportTo(target, shouldLookAt)
+	local targetPos = getWorldPosition(target)
+	if not targetPos then
+		return false
+	end
+	return teleportToPos(targetPos, shouldLookAt ~= false and targetPos or nil)
 end
 
 local statusCallback = nil
@@ -1559,7 +1576,6 @@ local function playLobbyPad()
 			return
 		end
 
-		-- Re-verify nobody stepped onto the pad while teleporting
 		if not isPadAvailable(chosenPad) then
 			setStatus("Pad" .. chosenIndex .. " taken — finding another empty pad...")
 			playLobbyPad()
@@ -1746,6 +1762,107 @@ local function getLanding()
 		end
 	end
 	return workspace:FindFirstChild("Landing", true)
+end
+
+local function getBackOfFloorPosition(floor)
+	if not floor then
+		return nil
+	end
+
+	local floorCF, floorSize
+	if floor:IsA("BasePart") then
+		floorCF = floor.CFrame
+		floorSize = floor.Size
+	elseif floor:IsA("Model") then
+		floorCF, floorSize = floor:GetBoundingBox()
+	else
+		return getWorldPosition(floor)
+	end
+
+	local center = floorCF.Position
+	local topY = center.Y + (floorSize.Y * 0.5)
+
+	local backDir = -floorCF.LookVector
+	local exitFolder = getExit()
+	local exitPos = exitFolder and getWorldPosition(exitFolder)
+	if exitPos then
+		local awayFromExit = Vector3.new(center.X - exitPos.X, 0, center.Z - exitPos.Z)
+		if awayFromExit.Magnitude > 0.1 then
+			backDir = awayFromExit.Unit
+		end
+	end
+
+	local sideDir = backDir:Cross(Vector3.yAxis)
+	if sideDir.Magnitude > 0.001 then
+		sideDir = sideDir.Unit
+	else
+		sideDir = floorCF.RightVector
+	end
+
+	local depthSpan = math.abs(floorCF.RightVector:Dot(backDir)) * floorSize.X
+		+ math.abs(floorCF.LookVector:Dot(backDir)) * floorSize.Z
+	local widthSpan = math.abs(floorCF.RightVector:Dot(sideDir)) * floorSize.X
+		+ math.abs(floorCF.LookVector:Dot(sideDir)) * floorSize.Z
+
+	local backOffset = math.max(2.0, depthSpan * BACK_OF_LIFT_RATIO)
+
+	dropCounter += 1
+	local lane = (dropCounter % 3) - 1
+	local sideOffset = lane * math.min(2.2, widthSpan * 0.22)
+
+	local dropPos = center + (backDir * backOffset) + (sideDir * sideOffset)
+	return Vector3.new(dropPos.X, topY, dropPos.Z)
+end
+
+-- Pulls stand position inward onto the lift floor away from the wall-mounted Down button
+local function getSafeDownStandPosition(down)
+	local downPos = getWorldPosition(down)
+	if not downPos then
+		return nil, nil
+	end
+
+	local floor = getFloor()
+	if not floor then
+		return downPos, downPos
+	end
+
+	local floorCF, floorSize
+	if floor:IsA("BasePart") then
+		floorCF = floor.CFrame
+		floorSize = floor.Size
+	elseif floor:IsA("Model") then
+		floorCF, floorSize = floor:GetBoundingBox()
+	else
+		local fPos = getWorldPosition(floor) or downPos
+		local inward = Vector3.new(fPos.X - downPos.X, 0, fPos.Z - downPos.Z)
+		local dir = inward.Magnitude > 0.05 and inward.Unit or Vector3.zero
+		return downPos + dir * DOWN_WALL_STANDOFF, downPos
+	end
+
+	local floorCenter = floorCF.Position
+	local floorTopY = floorCenter.Y + (floorSize.Y * 0.5)
+
+	local inwardXZ = Vector3.new(floorCenter.X - downPos.X, 0, floorCenter.Z - downPos.Z)
+	local distToCenter = inwardXZ.Magnitude
+	local standPos
+	if distToCenter > 0.05 then
+		local pullback = math.min(DOWN_WALL_STANDOFF, distToCenter)
+		standPos = Vector3.new(downPos.X, floorTopY, downPos.Z) + inwardXZ.Unit * pullback
+	else
+		standPos = Vector3.new(floorCenter.X, floorTopY, floorCenter.Z)
+	end
+
+	-- Clamp inside safe interior margin of the lift floor so player never clips any wall
+	local localOffset = floorCF:PointToObjectSpace(standPos)
+	local maxHalfX = math.max(0.5, (floorSize.X * 0.5) - 2.2)
+	local maxHalfZ = math.max(0.5, (floorSize.Z * 0.5) - 2.2)
+	local clampedLocal = Vector3.new(
+		math.clamp(localOffset.X, -maxHalfX, maxHalfX),
+		localOffset.Y,
+		math.clamp(localOffset.Z, -maxHalfZ, maxHalfZ)
+	)
+	local safeWorld = floorCF:PointToWorldSpace(clampedLocal)
+	return Vector3.new(safeWorld.X, floorTopY, safeWorld.Z), downPos
 end
 
 local function isNearFloor(item, floor)
@@ -2272,7 +2389,7 @@ local function initPlayerTracking()
 end
 
 -- ============================================================================
--- AUTO PLAY (FARM + VOTE + ESCAPE + RESULTS REMOTE HANDLER)
+-- AUTO PLAY (FAST BACK-OF-LIFT DROP + QUOTA GUARD + VOTE + ESCAPE + RESULTS)
 -- ============================================================================
 local function triggerReturnToLobby()
 	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
@@ -2324,7 +2441,6 @@ local function triggerReturnToLobby()
 		end
 	end
 
-	-- Also click any "Lobby" / "Return" / "Leave" button in PlayerGui (Results screen)
 	local pg = player:FindFirstChild("PlayerGui")
 	if pg then
 		for _, desc in ipairs(pg:GetDescendants()) do
@@ -2346,7 +2462,6 @@ local function triggerReturnToLobby()
 		end
 	end
 
-	-- Direct PlaceId teleport fallback
 	pcall(function()
 		TeleportService:Teleport(RETURN_PLACE_ID, player)
 	end)
@@ -2363,7 +2478,7 @@ local function handleResultsEventFired()
 	task.spawn(function()
 		if Config.AutoRestart then
 			setStatus("Results fired → firing PlayAgain...")
-			task.wait(0.25)
+			task.wait(0.2)
 			local remotes = ReplicatedStorage:FindFirstChild("Remotes")
 			local playAgain = remotes and remotes:FindFirstChild("PlayAgain")
 			if playAgain and playAgain:IsA("RemoteEvent") then
@@ -2390,14 +2505,27 @@ local function handleResultsEventFired()
 	end)
 end
 
-local function holdKey(keyCode, seconds)
-	VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
-	task.wait(seconds)
-	VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
-end
-
 local function findProximityPrompt(inst)
 	return inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+end
+
+local function isHoldingAnyItem()
+	local char = player.Character
+	if char then
+		if char:FindFirstChildWhichIsA("Tool") then
+			return true
+		end
+		for _, child in ipairs(char:GetChildren()) do
+			if child:GetAttribute("Value") ~= nil or child:GetAttribute("Rarity") ~= nil then
+				return true
+			end
+		end
+	end
+	local bp = player:FindFirstChild("Backpack")
+	if bp and bp:FindFirstChildWhichIsA("Tool") then
+		return true
+	end
+	return false
 end
 
 local function isItemPickedUp(item, pickupsFolder)
@@ -2417,7 +2545,7 @@ end
 local function tryPickup(item, pickupsFolder)
 	task.wait(PRE_INTERACT_WAIT)
 
-	for _ = 1, 2 do
+	for attempt = 1, 2 do
 		if not running or state ~= "farm" or not Config.AutoPlay or isItemPickedUp(item, pickupsFolder) then
 			return true
 		end
@@ -2433,28 +2561,38 @@ local function tryPickup(item, pickupsFolder)
 				RunService.Heartbeat:Wait()
 			end
 			lookAt(focusPos)
-			RunService.Heartbeat:Wait()
 		end
 
 		if prompt and fireproximityprompt then
 			local waitStart = os.clock()
-			while not prompt.Enabled and (os.clock() - waitStart) < 0.35 do
+			while not prompt.Enabled and (os.clock() - waitStart) < 0.25 do
 				RunService.Heartbeat:Wait()
 			end
 
-			local hold = math.max(prompt.HoldDuration or 0, HOLD_E_SECONDS)
+			local hold = prompt.HoldDuration or 0
 			fireproximityprompt(prompt)
-			task.wait(hold + 0.05)
+			if hold > 0 then
+				task.wait(hold + 0.02)
+			else
+				RunService.Heartbeat:Wait()
+			end
 		else
-			holdKey(Enum.KeyCode.E, HOLD_E_SECONDS)
+			VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+			task.wait(HOLD_E_SECONDS)
+			VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+		end
+
+		local confirmDeadline = os.clock() + 0.14
+		while os.clock() < confirmDeadline do
+			if isItemPickedUp(item, pickupsFolder) then
+				return true
+			end
 			RunService.Heartbeat:Wait()
 		end
 
-		if isItemPickedUp(item, pickupsFolder) then
-			return true
+		if attempt == 1 then
+			task.wait(0.03)
 		end
-
-		task.wait(0.12)
 	end
 
 	return isItemPickedUp(item, pickupsFolder)
@@ -2486,64 +2624,128 @@ local function fireDropOnce()
 end
 
 local function isItemDroppedOnLift(item, pickupsFolder, floor, beforeCount)
-	if item and item.Parent and pickupsFolder and item:IsDescendantOf(pickupsFolder) then
-		if not floor or isNearFloor(item, floor) then
+	if not isHoldingAnyItem() then
+		if not item or not item.Parent then
 			return true
 		end
-	end
-	if pickupsFolder and #pickupsFolder:GetChildren() > beforeCount then
-		return true
-	end
-	local char = player.Character
-	if item and item.Parent and char and not item:IsDescendantOf(char) and not item:IsDescendantOf(player.Backpack) then
-		return true
+		if pickupsFolder and item:IsDescendantOf(pickupsFolder) then
+			if not floor or isNearFloor(item, floor) then
+				return true
+			end
+		end
+		if pickupsFolder and #pickupsFolder:GetChildren() > beforeCount then
+			return true
+		end
+		local char = player.Character
+		if char and not item:IsDescendantOf(char) and not item:IsDescendantOf(player.Backpack) then
+			return true
+		end
 	end
 	return false
 end
 
-local function dropAtLift(item, pickupsFolder, floor)
-	local beforeCount = pickupsFolder and #pickupsFolder:GetChildren() or 0
+-- Frame-polled settle so Quota met interrupts immediately on the exact frame
+local function waitSettleOrVoteBreak(duration)
+	local deadline = os.clock() + duration
+	while running and Config.AutoPlay and os.clock() < deadline do
+		if state == "vote" and not isHoldingAnyItem() then
+			return false
+		end
+		RunService.Heartbeat:Wait()
+	end
+	return running and Config.AutoPlay
+end
 
-	if floor then
-		teleportTo(floor, false)
+local function dropAtBackOfLift(item, pickupsFolder, floor)
+	local beforeCount = pickupsFolder and #pickupsFolder:GetChildren() or 0
+	local backPos = getBackOfFloorPosition(floor)
+
+	if backPos then
+		teleportToPos(backPos, nil)
 	end
 
-	task.wait(DROP_SETTLE_DELAY * 0.75)
-	if not running or state ~= "farm" or not Config.AutoPlay then
+	if not waitSettleOrVoteBreak(DROP_SETTLE_DELAY) then
 		return
 	end
 
-	if floor then
+	if state == "vote" and not isHoldingAnyItem() then
+		return
+	end
+
+	if backPos then
 		local hrp = getHRP()
-		local floorPos = getWorldPosition(floor)
-		if hrp and floorPos then
-			hrp.CFrame = CFrame.new(floorPos + Vector3.new(0, 2.55, 0))
+		if hrp then
+			hrp.CFrame = CFrame.new(backPos + Vector3.new(0, 2.55, 0))
 			hrp.AssemblyLinearVelocity = Vector3.zero
 		end
-	end
-
-	task.wait(DROP_SETTLE_DELAY * 0.25)
-	if not running or state ~= "farm" or not Config.AutoPlay then
-		return
 	end
 
 	fireDropOnce()
 
 	local start = os.clock()
 	local retried = false
-	while running and state == "farm" and Config.AutoPlay and (os.clock() - start) < DROP_CONFIRM_TIMEOUT do
-		if isItemDroppedOnLift(item, pickupsFolder, floor, beforeCount) then
-			task.wait(POST_DROP_SETTLE)
+	while running and Config.AutoPlay and (os.clock() - start) < DROP_CONFIRM_TIMEOUT do
+		if state == "vote" and not isHoldingAnyItem() then
 			return
 		end
-		if not retried and (os.clock() - start) >= (DROP_CONFIRM_TIMEOUT * 0.5) then
+		if isItemDroppedOnLift(item, pickupsFolder, floor, beforeCount) then
+			if state ~= "vote" then
+				task.wait(POST_DROP_SETTLE)
+			end
+			return
+		end
+		if not retried and (os.clock() - start) >= 0.08 then
 			retried = true
 			fireDropOnce()
 		end
 		RunService.Heartbeat:Wait()
 	end
 
-	task.wait(POST_DROP_SETTLE)
+	if state ~= "vote" then
+		task.wait(POST_DROP_SETTLE)
+	end
+end
+
+local function flushHeldItemBeforeVote()
+	if not running or not Config.AutoPlay or not isHoldingAnyItem() then
+		return
+	end
+
+	local floor = getFloor()
+	local backPos = getBackOfFloorPosition(floor)
+	if backPos then
+		teleportToPos(backPos, nil)
+		local settleEnd = os.clock() + DROP_SETTLE_DELAY
+		while running and Config.AutoPlay and os.clock() < settleEnd do
+			if not isHoldingAnyItem() then
+				return
+			end
+			RunService.Heartbeat:Wait()
+		end
+		if not running or not Config.AutoPlay or not isHoldingAnyItem() then
+			return
+		end
+		local hrp = getHRP()
+		if hrp then
+			hrp.CFrame = CFrame.new(backPos + Vector3.new(0, 2.55, 0))
+			hrp.AssemblyLinearVelocity = Vector3.zero
+		end
+	end
+
+	fireDropOnce()
+
+	local deadline = os.clock() + 0.14
+	while running and Config.AutoPlay and os.clock() < deadline do
+		if not isHoldingAnyItem() then
+			return
+		end
+		RunService.Heartbeat:Wait()
+	end
+
+	if isHoldingAnyItem() then
+		fireDropOnce()
+		RunService.Heartbeat:Wait()
+	end
 end
 
 local function processPickup(item, pickupsFolder)
@@ -2554,16 +2756,22 @@ local function processPickup(item, pickupsFolder)
 	if not teleportTo(item, true) then
 		return
 	end
-	if not running or state ~= "farm" or not Config.AutoPlay then return end
+	if not running or state ~= "farm" or not Config.AutoPlay then
+		return
+	end
 
 	if not tryPickup(item, pickupsFolder) then
 		return
 	end
 
-	task.wait(POST_PICKUP_DELAY)
-	if not running or state ~= "farm" or not Config.AutoPlay then return end
+	if POST_PICKUP_DELAY > 0 then
+		task.wait(POST_PICKUP_DELAY)
+	end
+	if not running or not Config.AutoPlay then
+		return
+	end
 
-	dropAtLift(item, pickupsFolder, getFloor())
+	dropAtBackOfLift(item, pickupsFolder, getFloor())
 end
 
 local function stopVoteHold()
@@ -2582,34 +2790,68 @@ local function startVoteHold()
 		return
 	end
 
-	local down = getDown()
-	if not down then
-		return
-	end
-
-	teleportTo(down, true)
-	task.wait(0.2)
-
-	local downPos = getWorldPosition(down)
-	if downPos then
-		lookAt(downPos)
-	end
-
 	voteHoldThread = task.spawn(function()
-		local prompt = findProximityPrompt(down)
+		flushHeldItemBeforeVote()
+
+		if not running or state ~= "vote" or not Config.AutoPlay then
+			return
+		end
+
+		local down = getDown()
+		if not down then
+			return
+		end
+
+		local standPos, downPos = getSafeDownStandPosition(down)
+		if standPos and downPos then
+			teleportToPos(standPos, downPos)
+		else
+			teleportTo(down, true)
+		end
+
+		-- Immediate press right after replication settle so we don't wait for the loop check
+		RunService.Heartbeat:Wait()
+		if running and state == "vote" and Config.AutoPlay then
+			local initPrompt = findProximityPrompt(down)
+			if initPrompt and initPrompt.Enabled then
+				if fireproximityprompt then
+					fireproximityprompt(initPrompt)
+				else
+					VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+				end
+			end
+		end
 
 		while running and state == "vote" and Config.AutoPlay do
-			if downPos then
-				lookAt(downPos)
+			down = getDown()
+			if not down then
+				break
 			end
 
+			local safeStand, curDownPos = getSafeDownStandPosition(down)
+			local hrp = getHRP()
+			if hrp and safeStand and curDownPos then
+				local flatDist = Vector2.new(hrp.Position.X - safeStand.X, hrp.Position.Z - safeStand.Z).Magnitude
+				if flatDist > 3.5 or (hrp.Position - curDownPos).Magnitude > 8 then
+					teleportToPos(safeStand, curDownPos)
+					RunService.Heartbeat:Wait()
+				else
+					lookAt(curDownPos)
+				end
+			end
+
+			local prompt = findProximityPrompt(down)
 			if prompt and fireproximityprompt then
-				local hold = math.max(prompt.HoldDuration or 0, 0.5)
-				fireproximityprompt(prompt)
-				task.wait(hold + 0.05)
+				if not prompt.Enabled then
+					RunService.Heartbeat:Wait()
+				else
+					local hold = math.max(prompt.HoldDuration or 0, 0.25)
+					fireproximityprompt(prompt)
+					task.wait(hold + 0.02)
+				end
 			else
 				VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
-				task.wait(0.4)
+				task.wait(0.25)
 			end
 		end
 
@@ -2665,7 +2907,7 @@ local function startDoorWatch()
 				break
 			end
 
-			task.wait(0.1)
+			task.wait(0.05)
 		end
 	end)
 end
@@ -2692,18 +2934,18 @@ local function startEscapeWatch()
 		while running and state == "escape" and Config.AutoPlay and os.clock() < deadline do
 			local landing = getLanding()
 			if landing then
-				task.wait(0.25)
+				task.wait(0.15)
 				if not running or state ~= "escape" or not Config.AutoPlay then
 					return
 				end
 				teleportTo(landing, true)
-				task.wait(0.15)
+				task.wait(0.1)
 				if running and state == "escape" and Config.AutoPlay and landing.Parent then
 					teleportTo(landing, true)
 				end
 				return
 			end
-			task.wait(0.1)
+			task.wait(0.05)
 		end
 	end)
 end
@@ -2840,7 +3082,7 @@ local function initInGameSystems()
 				local children = getSortedPickups(pickupsFolder)
 
 				if #children == 0 then
-					task.wait(0.35)
+					task.wait(0.15)
 				else
 					for _, item in ipairs(children) do
 						if not running or state ~= "farm" or not Config.AutoPlay then
@@ -2852,9 +3094,9 @@ local function initInGameSystems()
 						end
 					end
 				end
-				task.wait(0.15)
+				task.wait(0.05)
 			else
-				task.wait(0.2)
+				task.wait(0.1)
 			end
 		end
 	end)
@@ -2936,7 +3178,6 @@ local function createGUI()
 		topCursor.Parent = screenGui
 		topCursorRef = topCursor
 	else
-		-- Mobile-exclusive floating Open GUI button (hidden while GUI is open, visible when minimized)
 		local openBtn = Instance.new("TextButton")
 		openBtn.Name = "MobileOpenGuiButton"
 		openBtn.Size = UDim2.new(0, 108, 0, 34)
@@ -2962,7 +3203,6 @@ local function createGUI()
 		end)
 		mobileOpenBtnRef = openBtn
 
-		-- Mobile-exclusive floating Noclip toggle pill (appears when Noclip is toggled ON in Fun tab)
 		local noclipHudBtn = Instance.new("TextButton")
 		noclipHudBtn.Name = "MobileNoclipHudButton"
 		noclipHudBtn.Size = UDim2.new(0, 116, 0, 36)
@@ -3044,7 +3284,7 @@ local function createGUI()
 	titleLabel.Position = UDim2.new(0, 12, 0, 0)
 	titleLabel.BackgroundTransparency = 1
 	titleLabel.Font = Enum.Font.GothamBold
-	titleLabel.Text = "Tell a Trusted Adult - A DTYF Script by dudeDX"
+	titleLabel.Text = "Tell a Trusted Adult - Script by dudeDX"
 	titleLabel.TextColor3 = Color3.fromRGB(235, 238, 245)
 	titleLabel.TextSize = isMobile and 11 or 13
 	titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
@@ -3077,7 +3317,6 @@ local function createGUI()
 		cleanup(false)
 	end)
 
-	-- Dragging Logic (supports Touch on Mobile, Mouse on PC)
 	makeDraggable(topBar, mainFrame)
 
 	-- Body Container
@@ -3145,7 +3384,6 @@ local function createGUI()
 		end
 	end
 
-	-- Helper: Create Tab
 	local tabs = {}
 	local function addTab(tabName)
 		local btn = Instance.new("TextButton")
@@ -3191,7 +3429,6 @@ local function createGUI()
 		return page
 	end
 
-	-- Helper: Toggle Row
 	local function addToggle(parentPage, labelText, configKey, onChanged, locked)
 		local row = Instance.new("Frame")
 		row.Size = UDim2.new(1, 0, 0, 36)
@@ -3247,7 +3484,6 @@ local function createGUI()
 		return updateVisual
 	end
 
-	-- Helper: Keybind Selector Row (PC only)
 	local function addKeybindRow(parentPage, labelText, configKey)
 		local row = Instance.new("Frame")
 		row.Size = UDim2.new(1, 0, 0, 36)
@@ -3316,7 +3552,6 @@ local function createGUI()
 		end)
 	end
 
-	-- Helper: Note / Sub-label
 	local function addNoteLabel(parentPage, noteText)
 		local note = Instance.new("TextLabel")
 		note.Size = UDim2.new(1, -8, 0, 16)
@@ -3330,7 +3565,6 @@ local function createGUI()
 		return note
 	end
 
-	-- Helper: Multi-Select Dropdown Row
 	local function addMultiSelectDropdown(parentPage, labelText, options, configKey)
 		local container = Instance.new("Frame")
 		container.Size = UDim2.new(1, 0, 0, 36)
@@ -3612,7 +3846,6 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, ga
 			return
 		end
 
-		-- Toggle Noclip on/off with G while Noclip (G) is enabled in the Fun tab (PC)
 		if not gameProcessed and input.KeyCode == NOCLIP_KEY and Config.NoclipEnabled then
 			if noclipActive then
 				disableNoclipMode()
@@ -3626,7 +3859,6 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, ga
 	end
 end))
 
--- Keep Roblox cursor unlocked & rendered on top of the game's custom cursor while GUI is open in-match (PC only)
 if not isMobile then
 	table.insert(connections, RunService.RenderStepped:Connect(function()
 		if running and (not isLobby) and guiVisible then
