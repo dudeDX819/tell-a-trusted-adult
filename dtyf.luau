@@ -2274,6 +2274,84 @@ end
 -- ============================================================================
 -- AUTO PLAY (FARM + VOTE + ESCAPE + RESULTS REMOTE HANDLER)
 -- ============================================================================
+local function triggerReturnToLobby()
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	if remotes then
+		local lobbyRemoteNames = {
+			"ReturnToLobby",
+			"BackToLobby",
+			"Lobby",
+			"Leave",
+			"Exit",
+			"Quit",
+			"MainMenu",
+			"Menu",
+		}
+		for _, rName in ipairs(lobbyRemoteNames) do
+			local rem = remotes:FindFirstChild(rName)
+			if rem then
+				if rem:IsA("RemoteEvent") then
+					pcall(function()
+						rem:FireServer()
+					end)
+				elseif rem:IsA("RemoteFunction") then
+					task.spawn(function()
+						pcall(function()
+							rem:InvokeServer()
+						end)
+					end)
+				end
+			end
+		end
+
+		for _, child in ipairs(remotes:GetChildren()) do
+			local lower = string.lower(child.Name)
+			if string.find(lower, "lobby", 1, true)
+				or string.find(lower, "leave", 1, true)
+				or string.find(lower, "return", 1, true) then
+				if child:IsA("RemoteEvent") then
+					pcall(function()
+						child:FireServer()
+					end)
+				elseif child:IsA("RemoteFunction") then
+					task.spawn(function()
+						pcall(function()
+							child:InvokeServer()
+						end)
+					end)
+				end
+			end
+		end
+	end
+
+	-- Also click any "Lobby" / "Return" / "Leave" button in PlayerGui (Results screen)
+	local pg = player:FindFirstChild("PlayerGui")
+	if pg then
+		for _, desc in ipairs(pg:GetDescendants()) do
+			if desc:IsA("TextButton") or desc:IsA("ImageButton") then
+				local lowerName = string.lower(desc.Name)
+				local lowerText = desc:IsA("TextButton") and string.lower(desc.Text or "") or ""
+				if string.find(lowerName, "lobby", 1, true)
+					or string.find(lowerName, "return", 1, true)
+					or string.find(lowerName, "leave", 1, true)
+					or string.find(lowerText, "lobby", 1, true)
+					or string.find(lowerText, "return", 1, true)
+					or string.find(lowerText, "leave", 1, true) then
+					if firesignal then
+						pcall(firesignal, desc.MouseButton1Click)
+						pcall(firesignal, desc.Activated)
+					end
+				end
+			end
+		end
+	end
+
+	-- Direct PlaceId teleport fallback
+	pcall(function()
+		TeleportService:Teleport(RETURN_PLACE_ID, player)
+	end)
+end
+
 local function handleResultsEventFired()
 	if not running or isLobby or not Config.AutoPlay or handlingResults then
 		return
@@ -2296,14 +2374,18 @@ local function handleResultsEventFired()
 			else
 				setStatus("Remotes.PlayAgain not found!")
 			end
-			task.wait(1.5)
+			task.wait(2.0)
 			handlingResults = false
 		else
-			setStatus("Results fired → teleporting to lobby...")
-			task.wait(0.25)
-			pcall(function()
-				TeleportService:Teleport(RETURN_PLACE_ID, player)
-			end)
+			setStatus("Results fired → returning to lobby...")
+			task.wait(0.2)
+			triggerReturnToLobby()
+			task.wait(1.0)
+			if running and not isLobby and not Config.AutoRestart then
+				triggerReturnToLobby()
+			end
+			task.wait(2.5)
+			handlingResults = false
 		end
 	end)
 end
