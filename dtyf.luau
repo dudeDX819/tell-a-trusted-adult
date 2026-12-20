@@ -327,7 +327,7 @@ local BETWEEN_ITEMS = 0.01         -- Loop breather between items
 local NEAR_FLOOR_DISTANCE = 18     -- Radius around lift floor considered "collected"
 local DOOR_MOVE_THRESHOLD = 0.5
 local BACK_OF_LIFT_RATIO = 0.34    -- How far back from floor center toward rear wall
-local DOWN_WALL_STANDOFF = 2.0     -- Studs pulled inward toward lift floor so player never clips into wall
+local DOWN_WALL_STANDOFF = 2.0     -- Studs pulled inward toward lift floor (clear of wall, well inside prompt range)
 local CLEANUP_INTERVAL = 0.2
 
 -- Runtime State
@@ -353,6 +353,7 @@ local topCursorRef
 local mobileOpenBtnRef
 local mobileNoclipBtnRef
 local savedGameMouseIcon = nil
+local guardedDownPrompt = nil
 
 -- Fun Tab State (Noclip, Fullbright & Infinite Stamina)
 local noclipActive = false
@@ -566,6 +567,7 @@ local function cleanup(isReExecReplacement)
 	topCursorRef = nil
 	mobileOpenBtnRef = nil
 	mobileNoclipBtnRef = nil
+	guardedDownPrompt = nil
 
 	if not isLobby and not isMobile then
 		restoreFirstPersonMouse()
@@ -1715,6 +1717,11 @@ local function getLift()
 	return workspace:FindFirstChild("Lift")
 end
 
+local function getBack()
+	local lift = getLift()
+	return lift and (lift:FindFirstChild("Back") or lift:FindFirstChild("Back", true))
+end
+
 local function purgeLiftRacks()
 	local lift = getLift()
 	if not lift then
@@ -1736,6 +1743,54 @@ end
 local function getDown()
 	local lift = getLift()
 	return lift and lift:FindFirstChild("Down")
+end
+
+local function syncDownQuotaPromptState(prompt)
+	if not prompt or not prompt:IsA("ProximityPrompt") or not prompt.Parent then
+		return
+	end
+	if not Config.RemoveMicrotransactions then
+		return
+	end
+
+	local rawText = tostring(prompt.ActionText or "")
+	if string.find(string.upper(rawText), "FILL QUOTA", 1, true) then
+		if prompt.Enabled then
+			prompt.Enabled = false
+		end
+	elseif rawText == "Go down" then
+		if not prompt.Enabled then
+			prompt.Enabled = true
+		end
+	end
+end
+
+local function guardDownQuotaPrompt()
+	if not running or isLobby or not Config.RemoveMicrotransactions then
+		return
+	end
+
+	local down = getDown()
+	local att = down and down:FindFirstChild("Attachment")
+	local prompt = att and att:FindFirstChildWhichIsA("ProximityPrompt")
+	if not prompt then
+		return
+	end
+
+	syncDownQuotaPromptState(prompt)
+
+	if guardedDownPrompt ~= prompt then
+		guardedDownPrompt = prompt
+		table.insert(connections, prompt:GetPropertyChangedSignal("ActionText"):Connect(function()
+			syncDownQuotaPromptState(prompt)
+		end))
+		table.insert(connections, prompt:GetPropertyChangedSignal("Enabled"):Connect(function()
+			local rawText = tostring(prompt.ActionText or "")
+			if string.find(string.upper(rawText), "FILL QUOTA", 1, true) and prompt.Enabled then
+				prompt.Enabled = false
+			end
+		end))
+	end
 end
 
 local function getExit()
@@ -1762,6 +1817,33 @@ local function getLanding()
 		end
 	end
 	return workspace:FindFirstChild("Landing", true)
+end
+
+-- Aims character horizontally toward Lift.Back and pitches camera straight downward
+local function lookAtBackAndDown()
+	local hrp = getHRP()
+	if not hrp then
+		return
+	end
+
+	local back = getBack()
+	local backPos = back and getWorldPosition(back)
+	local from = hrp.Position
+
+	if backPos then
+		local flatTarget = Vector3.new(backPos.X, from.Y, backPos.Z)
+		if (flatTarget - from).Magnitude >= 0.05 then
+			hrp.CFrame = CFrame.lookAt(from, flatTarget)
+		end
+	end
+
+	local cam = Workspace.CurrentCamera
+	if cam then
+		local camPos = cam.CFrame.Position
+		local lookDir = hrp.CFrame.LookVector
+		local downTarget = camPos + Vector3.new(lookDir.X * 0.15, -1, lookDir.Z * 0.15)
+		cam.CFrame = CFrame.lookAt(camPos, downTarget)
+	end
 end
 
 local function getBackOfFloorPosition(floor)
@@ -1852,7 +1934,6 @@ local function getSafeDownStandPosition(down)
 		standPos = Vector3.new(floorCenter.X, floorTopY, floorCenter.Z)
 	end
 
-	-- Clamp inside safe interior margin of the lift floor so player never clips any wall
 	local localOffset = floorCF:PointToObjectSpace(standPos)
 	local maxHalfX = math.max(0.5, (floorSize.X * 0.5) - 2.2)
 	local maxHalfZ = math.max(0.5, (floorSize.Z * 0.5) - 2.2)
@@ -1958,23 +2039,37 @@ end
 local function buildBodyChams(rootTarget, color)
 	local chams = {}
 	local parts = {}
-	if rootTarget:IsA("BasePart") then
+
+	local function shouldIncludePart(part)
+		if not part:IsA("BasePart") then
+			return false
+		end
+		local lowerName = string.lower(part.Name)
+		-- Skip invisible hitboxes, root parts, and sensor/bounding parts
+		if lowerName == "humanoidrootpart" or lowerName == "hitbox" or lowerName == "root" or part.Transparency >= 0.95 then
+			return false
+		end
+		return true
+	end
+
+	if shouldIncludePart(rootTarget) then
 		table.insert(parts, rootTarget)
 	end
 	for _, desc in ipairs(rootTarget:GetDescendants()) do
-		if desc:IsA("BasePart") and desc.Name ~= "HumanoidRootPart" then
+		if shouldIncludePart(desc) then
 			table.insert(parts, desc)
 		end
 	end
+
 	for _, part in ipairs(parts) do
 		local box = Instance.new("BoxHandleAdornment")
 		box.Name = "dudeDX_CatCham"
 		box.Adornee = part
 		box.AlwaysOnTop = true
 		box.ZIndex = 10
-		box.Size = part.Size + Vector3.new(0.08, 0.08, 0.08)
+		box.Size = part.Size
 		box.Color3 = color
-		box.Transparency = 0.35
+		box.Transparency = 0.55
 		box.Parent = screenGui or part
 		table.insert(chams, box)
 	end
@@ -2179,6 +2274,9 @@ local function attachAnomalyVisualESP(entry)
 	if isAnyPlayerObject(entry) then
 		return
 	end
+	if string.lower(entry.Name) == "lead" or isInsideFolderNamed(entry, "Lead") then
+		return
+	end
 
 	local function resolveAnomalyBodyAndName(target)
 		if target:IsA("Model") then
@@ -2249,14 +2347,86 @@ local function hookEspFolder(folder, attachFn)
 	end))
 end
 
+-- Forward declaration to prevent nil-call / shadowing warnings in hookBackroomsMapAndMonster
+local refreshESP
+
+local function isBackroomsTheme()
+	local map = workspace:FindFirstChild("Map")
+	if not map then
+		return false
+	end
+	local theme = map:GetAttribute("Theme")
+	return typeof(theme) == "string" and string.lower(theme) == "backrooms"
+end
+
+local function scanBackroomsMonster()
+	if not running or isLobby or not Config.EspMaster or not Config.ViewAnomalies then
+		return
+	end
+	if not isBackroomsTheme() then
+		return
+	end
+
+	local monster = workspace:FindFirstChild("Monster")
+	if not monster then
+		return
+	end
+
+	-- Clean up any old per-part ESP tags accidentally attached to children of Monster
+	for inst, data in pairs(espObjects) do
+		if inst ~= monster and inst:IsDescendantOf(monster) and data.category == "Anomalies" then
+			removeESPFor(inst)
+		end
+	end
+
+	-- BoxHandleAdornment chams exclusively for the Backrooms monster, single core "Monster" tag
+	createGenericESP(monster, "Anomalies", COLOR_ANOMALY_RED, monster.Name, false, true)
+end
+
+local function hookBackroomsMapAndMonster()
+	local map = workspace:FindFirstChild("Map")
+	if map and not hookedEspFolders[map] then
+		hookedEspFolders[map] = true
+		table.insert(connections, map:GetAttributeChangedSignal("Theme"):Connect(function()
+			if not running or isLobby then
+				return
+			end
+			if isBackroomsTheme() then
+				scanBackroomsMonster()
+			else
+				refreshESP()
+			end
+		end))
+	end
+
+	local monster = workspace:FindFirstChild("Monster")
+	if monster and not hookedEspFolders[monster] then
+		hookedEspFolders[monster] = true
+		table.insert(connections, monster.DescendantAdded:Connect(function(desc)
+			if running and not isLobby and Config.EspMaster and Config.ViewAnomalies and isBackroomsTheme() then
+				if desc:IsA("BasePart") or desc:IsA("Model") then
+					task.defer(function()
+						removeESPFor(monster)
+						scanBackroomsMonster()
+					end)
+				end
+			end
+		end))
+	end
+end
+
 local function isIgnoredAnomalySubModel(inst)
 	if not inst or not inst.Parent then
 		return true
 	end
-	if string.lower(inst.Name) == "skin" then
+	local lowerName = string.lower(inst.Name)
+	if lowerName == "skin" or lowerName == "lead" then
 		return true
 	end
-	if isInsideFolderNamed(inst, "Monster") then
+	if isInsideFolderNamed(inst, "Lead") then
+		return true
+	end
+	if isInsideFolderNamed(inst, "Monster") and not isBackroomsTheme() then
 		return true
 	end
 	local curr = inst.Parent
@@ -2269,7 +2439,7 @@ local function isIgnoredAnomalySubModel(inst)
 	return false
 end
 
-local function refreshESP()
+refreshESP = function()
 	if isLobby or not Config.EspMaster then
 		clearAllESP()
 		return
@@ -2312,6 +2482,9 @@ local function refreshESP()
 	end
 
 	if Config.ViewAnomalies then
+		hookBackroomsMapAndMonster()
+		scanBackroomsMonster()
+
 		local anomalyVisualsFolder = workspace:FindFirstChild("AnomalyVisuals")
 		if anomalyVisualsFolder then
 			hookEspFolder(anomalyVisualsFolder, attachAnomalyVisualESP)
@@ -2328,7 +2501,7 @@ local function refreshESP()
 				end
 			elseif not isInsideFolderNamed(inst, "AnomalyVisuals") and not isInsideFolderNamed(inst, "Anomalies") and not isIgnoredAnomalySubModel(inst) then
 				if inst.Name == "Monster" and (inst:IsA("Model") or inst:IsA("BasePart")) then
-					createGenericESP(inst, "Anomalies", COLOR_ANOMALY_RED, inst.Name, false)
+					createGenericESP(inst, "Anomalies", COLOR_ANOMALY_RED, inst.Name, false, isBackroomsTheme())
 				elseif isUnknownHumanoidModel(inst) then
 					createGenericESP(inst, "Anomalies", COLOR_ANOMALY_RED, inst.Name, false)
 				end
@@ -2662,6 +2835,8 @@ local function dropAtBackOfLift(item, pickupsFolder, floor)
 
 	if backPos then
 		teleportToPos(backPos, nil)
+		RunService.Heartbeat:Wait()
+		lookAtBackAndDown()
 	end
 
 	if not waitSettleOrVoteBreak(DROP_SETTLE_DELAY) then
@@ -2677,6 +2852,8 @@ local function dropAtBackOfLift(item, pickupsFolder, floor)
 		if hrp then
 			hrp.CFrame = CFrame.new(backPos + Vector3.new(0, 2.55, 0))
 			hrp.AssemblyLinearVelocity = Vector3.zero
+			RunService.Heartbeat:Wait()
+			lookAtBackAndDown()
 		end
 	end
 
@@ -2696,6 +2873,7 @@ local function dropAtBackOfLift(item, pickupsFolder, floor)
 		end
 		if not retried and (os.clock() - start) >= 0.08 then
 			retried = true
+			lookAtBackAndDown()
 			fireDropOnce()
 		end
 		RunService.Heartbeat:Wait()
@@ -2715,6 +2893,9 @@ local function flushHeldItemBeforeVote()
 	local backPos = getBackOfFloorPosition(floor)
 	if backPos then
 		teleportToPos(backPos, nil)
+		RunService.Heartbeat:Wait()
+		lookAtBackAndDown()
+
 		local settleEnd = os.clock() + DROP_SETTLE_DELAY
 		while running and Config.AutoPlay and os.clock() < settleEnd do
 			if not isHoldingAnyItem() then
@@ -2729,6 +2910,8 @@ local function flushHeldItemBeforeVote()
 		if hrp then
 			hrp.CFrame = CFrame.new(backPos + Vector3.new(0, 2.55, 0))
 			hrp.AssemblyLinearVelocity = Vector3.zero
+			RunService.Heartbeat:Wait()
+			lookAtBackAndDown()
 		end
 	end
 
@@ -2743,6 +2926,7 @@ local function flushHeldItemBeforeVote()
 	end
 
 	if isHoldingAnyItem() then
+		lookAtBackAndDown()
 		fireDropOnce()
 		RunService.Heartbeat:Wait()
 	end
@@ -2952,6 +3136,7 @@ end
 
 local function runCleanupPass()
 	purgeLiftRacks()
+	guardDownQuotaPrompt()
 
 	for char, owner in pairs(playerCharacters) do
 		if not char.Parent or not owner or owner.Parent ~= Players then
@@ -2964,10 +3149,20 @@ local function initInGameSystems()
 	initPlayerTracking()
 	initMicrotransactionRemoval()
 	purgeLiftRacks()
+	guardDownQuotaPrompt()
 
 	table.insert(connections, workspace.DescendantAdded:Connect(function(inst)
 		if not running then
 			return
+		end
+
+		if inst.Parent == workspace and (inst.Name == "Map" or inst.Name == "Monster") then
+			task.defer(function()
+				hookBackroomsMapAndMonster()
+				if inst.Name == "Monster" and isBackroomsTheme() then
+					scanBackroomsMonster()
+				end
+			end)
 		end
 
 		if inst.Name == "FlameRack" or inst.Name == "RevolverRack" then
@@ -2995,7 +3190,7 @@ local function initInGameSystems()
 					task.defer(attachAnomalyVisualESP, inst)
 				elseif not isInsideFolderNamed(inst, "AnomalyVisuals") and not isInsideFolderNamed(inst, "Anomalies") and not isIgnoredAnomalySubModel(inst) then
 					if inst.Name == "Monster" and (inst:IsA("Model") or inst:IsA("BasePart")) then
-						task.defer(createGenericESP, inst, "Anomalies", COLOR_ANOMALY_RED, inst.Name, false)
+						task.defer(createGenericESP, inst, "Anomalies", COLOR_ANOMALY_RED, inst.Name, false, isBackroomsTheme())
 					elseif inst:IsA("Humanoid") and inst.Parent and inst.Parent:IsA("Model") then
 						task.defer(function()
 							if running and not isLobby and Config.EspMaster and Config.ViewAnomalies and not isIgnoredAnomalySubModel(inst.Parent) and isUnknownHumanoidModel(inst.Parent) then
@@ -3045,6 +3240,11 @@ local function initInGameSystems()
 					state = "vote"
 					stopDoorWatch()
 					startVoteHold()
+				elseif string.find(message, "Not enough in the lift, it stays.", 1, true) or message == "Bad" then
+					-- Fail-safe: items bounced out of the lift, go grab the next most valuable item
+					stopVoteHold()
+					state = "farm"
+					setStatus("Not enough in lift — grabbing another item!")
 				elseif string.find(message, "Vote passed", 1, true) then
 					state = "waitSold"
 					stopVoteHold()
