@@ -257,11 +257,17 @@ local function setStatus(text)
 	if UI.statusCallback then UI.statusCallback(text) end
 end
 
+local function clearChams(data)
+	if not data or not data.chams then return end
+	for _, cham in ipairs(data.chams) do destroySafe(cham) end
+	data.chams = nil
+end
+
 local function removeESPFor(inst)
 	local data = espObjects[inst]
 	if not data then return end
 	if data.conns then for _, c in ipairs(data.conns) do disconnectConn(c) end end
-	if data.chams then for _, cham in ipairs(data.chams) do destroySafe(cham) end end
+	clearChams(data)
 	destroySafe(data.highlight); destroySafe(data.billboard)
 	espObjects[inst] = nil
 end
@@ -1004,7 +1010,7 @@ local function buildBodyChams(root, color)
 		table.insert(chams, box)
 	end
 	add(root); for _, d in ipairs(root:GetDescendants()) do add(d) end
-	return chams
+	return #chams > 0 and chams or nil
 end
 local function createGenericESP(target, category, color, labelText, hasValue, forceChams)
 	if not running or isLobby or not Config.EspMaster or not target or not target.Parent then return end
@@ -1016,6 +1022,10 @@ local function createGenericESP(target, category, color, labelText, hasValue, fo
 		else
 			if ex.highlight then ex.highlight.Adornee, ex.highlight.FillColor, ex.highlight.OutlineColor = adorneeObj, color, color end
 			if ex.textLabel then ex.textLabel.Text, ex.textLabel.TextColor3 = labelText, color end
+			clearChams(ex)
+			if forceChams then
+				ex.chams = buildBodyChams(adorneeObj, color)
+			end
 			return
 		end
 	end
@@ -1109,24 +1119,31 @@ local function isBackroomsTheme()
 	return typeof(th) == "string" and string.lower(th) == "backrooms"
 end
 local function scanBackroomsMonster()
-	if not running or isLobby or not Config.EspMaster or not Config.ViewAnomalies or not isBackroomsTheme() then return end
-	local m = Workspace:FindFirstChild("Monster"); if not m then return end
-	for inst, d in pairs(espObjects) do if inst ~= m and inst:IsDescendantOf(m) and d.category == "Anomalies" then removeESPFor(inst) end end
-	createGenericESP(m, "Anomalies", ESP_COLORS.ANOMALY_RED, m.Name, false, true)
+	if not running or isLobby or not Config.EspMaster or not Config.ViewAnomalies then return end
+	local m = Workspace:FindFirstChild("Monster")
+	if not m then return end
+	local backrooms = isBackroomsTheme()
+	for inst, d in pairs(espObjects) do
+		if inst ~= m and inst:IsDescendantOf(m) and d.category == "Anomalies" then removeESPFor(inst) end
+	end
+	createGenericESP(m, "Anomalies", ESP_COLORS.ANOMALY_RED, m.Name, false, backrooms)
 end
 local function hookBackroomsMapAndMonster()
 	local map, m = Workspace:FindFirstChild("Map"), Workspace:FindFirstChild("Monster")
 	if map and not hookedEspFolders[map] then
 		hookedEspFolders[map] = true
 		table.insert(connections, map:GetAttributeChangedSignal("Theme"):Connect(function()
-			if running and not isLobby then if isBackroomsTheme() then scanBackroomsMonster() else refreshESP() end end
+			if running and not isLobby then
+				scanBackroomsMonster()
+				refreshESP()
+			end
 		end))
 	end
 	if m and not hookedEspFolders[m] then
 		hookedEspFolders[m] = true
 		table.insert(connections, m.DescendantAdded:Connect(function(d)
-			if running and not isLobby and Config.EspMaster and Config.ViewAnomalies and isBackroomsTheme() and (d:IsA("BasePart") or d:IsA("Model")) then
-				task.defer(function() removeESPFor(m); scanBackroomsMonster() end)
+			if running and not isLobby and Config.EspMaster and Config.ViewAnomalies and (d:IsA("BasePart") or d:IsA("Model")) then
+				task.defer(scanBackroomsMonster)
 			end
 		end))
 	end
@@ -1369,7 +1386,10 @@ local function initInGameSystems()
 	table.insert(connections, Workspace.DescendantAdded:Connect(function(inst)
 		if not running then return end
 		if inst.Parent == Workspace and (inst.Name == "Map" or inst.Name == "Monster") then
-			task.defer(function() hookBackroomsMapAndMonster(); if inst.Name == "Monster" and isBackroomsTheme() then scanBackroomsMonster() end end)
+			task.defer(function()
+				hookBackroomsMapAndMonster()
+				if inst.Name == "Monster" then scanBackroomsMonster() end
+			end)
 		end
 		if inst.Name == "FlameRack" or inst.Name == "RevolverRack" then
 			local lift = getLift(); if lift and inst:IsDescendantOf(lift) then task.defer(destroySafe, inst); return end
