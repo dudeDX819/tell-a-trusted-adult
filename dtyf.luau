@@ -742,7 +742,13 @@ local function startAutoSpin()
 			if not running or not Config.AutoSpin then return end
 			if not ok or typeof(res) ~= "table" then stopAutoSpin("Roll failed (invalid response)"); return end
 			if res.ok == false then
-				stopAutoSpin("Stopped: " .. tostring(res.reason or res.err or "Out of coins / rejected"))
+				local reason = tostring(res.reason or res.err or "Out of coins / rejected")
+				if string.find(string.lower(reason), "slow down", 1, true) then
+					setStatus("Rate limited — retrying...")
+					task.wait(1.0)
+					continue
+				end
+				stopAutoSpin("Stopped: " .. reason)
 				return
 			end
 
@@ -756,7 +762,7 @@ local function startAutoSpin()
 			end
 
 			if belowCost() then return end
-			task.wait(0.25)
+			task.wait(0.65)
 		end
 	end)
 end
