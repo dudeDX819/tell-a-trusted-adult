@@ -735,7 +735,7 @@ local function startAutoSpin()
 				return cls:InvokeServer("Roll", {
 					id = currentId,
 					slot = 1,
-					confirmed = false,
+					confirmed = true,
 				})
 			end)
 
