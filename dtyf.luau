@@ -30,19 +30,44 @@ local TIMING = {
 	PRE_INTERACT_WAIT = 0.05,
 	HOLD_E_SECONDS = 0.14,
 	POST_PICKUP_DELAY = 0.01,
-	DROP_SETTLE_DELAY = 0.15,
+	DROP_SETTLE_DELAY = 0.22,
 	POST_DROP_SETTLE = 0.015,
-	DROP_CONFIRM_TIMEOUT = 0.18,
-	BETWEEN_ITEMS = 0.01,
-	NEAR_FLOOR_DISTANCE = 18,
-	DOOR_MOVE_THRESHOLD = 0.5,
-	BACK_OF_LIFT_RATIO = 0.34,
+	BACK_OF_LIFT_RATIO = 0.40,
 	DOWN_WALL_STANDOFF = 2.0,
+	DOOR_MOVE_THRESHOLD = 0.5,
 	CLEANUP_INTERVAL = 0.2,
 }
 
-local CLASS_OPTIONS = { "Janitor", "Electrician", "Night Guard", "Medium" }
-local CLASS_REMOTE_ALIASES = { Janitor = "janitor", Electrician = "electrician", ["Night Guard"] = "nightguard", Medium = "medium" }
+local CLASS_OPTIONS = {
+	"Intern", "Courier", "Janitor", "Electrician", "Medic", "Thief", "Photographer",
+	"Appraiser", "Ventriloquist", "Hoarder", "Radio Operator", "Night Guard",
+	"Hunter", "Gambler", "Smuggler", "Medium", "Undertaker", "Lift Operator",
+	"Exorcist", "The Hollow", "The Soldier",
+}
+
+local CLASS_REMOTE_ALIASES = {
+	Intern = "Intern", Courier = "Courier", Janitor = "Janitor", Electrician = "Electrician",
+	Medic = "Medic", Thief = "Thief", Photographer = "Photographer", Appraiser = "Appraiser",
+	Ventriloquist = "Ventriloquist", Hoarder = "Hoarder", ["Radio Operator"] = "RadioOperator",
+	["Night Guard"] = "NightGuard", Hunter = "Hunter", Gambler = "Gambler", Smuggler = "Smuggler",
+	Medium = "Medium", Undertaker = "Undertaker", ["Lift Operator"] = "LiftOperator",
+	Exorcist = "Exorcist", ["The Hollow"] = "Hollow", ["The Soldier"] = "Soldier",
+}
+
+local SCRAP_SLOTS = {
+	-- Standard Scrap
+	Statue = 3, ["Marble Bust"] = 3,
+	GoldBar = 2, ["Gold Bar"] = 2,
+	Dumbbell = 2,
+	Safe = 2,
+	Boombox = 2,
+	-- GalaxyLoot
+	Sun = 3, ["The Sun"] = 3,
+	BlackHole = 3, ["Black Hole"] = 3,
+	Saturn = 2,
+	Jupiter = 2,
+	BigMeteor = 2, ["Fallen Star"] = 2,
+}
 
 local DEFAULT_CONFIG = {
 	ToggleGuiKey = "RightControl",
@@ -88,7 +113,6 @@ local MICROTRANSACTION_GUI_NAMES = { Shop = true, ShopButton = true, SkinMode = 
 local IGNORED_ANOMALY_NAMES = { skin = true, lead = true, reflection = true }
 local MATCH_WS_FOLDERS = { "Pickups", "Anomalies", "AnomalyVisuals", "LuckyBlocks", "Cats", "Lift", "EscapeHall" }
 local MATCH_MAP_FOLDERS = { "Lift", "Exit", "EscapeHall", "Pickups" }
-local OUT_OF_COINS_TOKENS = { "coin", "enough", "insufficient", "broke", "afford" }
 local LOBBY_REMOTE_NAMES = { "ReturnToLobby", "BackToLobby", "Lobby", "Leave", "Exit", "Quit", "MainMenu", "Menu" }
 local LOBBY_KEYWORDS = { "lobby", "leave", "return" }
 local SOLID_CHAR_PARTS = { HumanoidRootPart = true, Torso = true, UpperTorso = true, LowerTorso = true, Head = true }
@@ -638,34 +662,18 @@ local function getLobbyCoinsAmount()
 	return nil
 end
 
-local function matchAnyChosenClass(packed)
-	if typeof(packed) ~= "table" then return nil end
-	local map = {}
+local function matchClassId(classId)
+	if typeof(classId) ~= "string" then return nil end
+	local lower = string.lower(classId)
 	for _, opt in ipairs(CLASS_OPTIONS) do
 		if Config.ChosenClasses[opt] == true then
-			map[string.lower(opt)] = opt
-			if CLASS_REMOTE_ALIASES[opt] then map[string.lower(CLASS_REMOTE_ALIASES[opt])] = opt end
-		end
-	end
-	for i = 1, (packed.n or #packed) do
-		local v = packed[i]
-		if typeof(v) == "string" and map[string.lower(v)] then
-			return map[string.lower(v)]
-		elseif typeof(v) == "table" then
-			for _, sv in pairs(v) do if typeof(sv) == "string" and map[string.lower(sv)] then return map[string.lower(sv)] end end
+			local alias = CLASS_REMOTE_ALIASES[opt]
+			if (alias and string.lower(alias) == lower) or string.lower(opt) == lower then
+				return opt
+			end
 		end
 	end
 	return nil
-end
-local function isOutOfCoinsResponse(packed)
-	if typeof(packed) ~= "table" then return false end
-	local n = packed.n or #packed
-	if n == 0 then return true end
-	for i = 1, n do
-		local v = packed[i]
-		if v == false or (typeof(v) == "string" and hasAnyToken(string.lower(v), OUT_OF_COINS_TOKENS)) then return true end
-	end
-	return false
 end
 
 local function stopAutoSpin(reasonText)
@@ -675,16 +683,22 @@ local function stopAutoSpin(reasonText)
 	coinWatchConn = disconnectConn(coinWatchConn)
 	cancelThread("autoSpin"); cancelThread("coinWatch")
 end
+
 local function startAutoSpin()
-	cancelThread("autoSpin"); cancelThread("coinWatch"); coinWatchConn = disconnectConn(coinWatchConn)
+	cancelThread("autoSpin")
+	cancelThread("coinWatch")
+	coinWatchConn = disconnectConn(coinWatchConn)
+
 	if not hasAnyChosenClass() then stopAutoSpin("Select at least one class first!"); return end
 	local ic = getLobbyCoinsAmount()
 	if ic ~= nil and ic < C.SPIN_COST then stopAutoSpin("Not enough coins (< 500)"); return end
+
 	local function belowCost()
 		local c = getLobbyCoinsAmount()
 		if c ~= nil and c < C.SPIN_COST then stopAutoSpin("Stopped: Coins below 500"); return true end
 		return false
 	end
+
 	Threads.coinWatch = task.spawn(function()
 		local hooked
 		local function check() if running and Config.AutoSpin then belowCost() end end
@@ -692,37 +706,55 @@ local function startAutoSpin()
 			local obj = getLobbyCoinsAmountObject()
 			if obj and obj ~= hooked then
 				coinWatchConn = disconnectConn(coinWatchConn); hooked = obj
-				if obj:IsA("TextLabel") or obj:IsA("TextBox") or obj:IsA("TextButton") then coinWatchConn = obj:GetPropertyChangedSignal("Text"):Connect(check)
-				elseif obj:IsA("ValueBase") then coinWatchConn = obj.Changed:Connect(check) end
+				if obj:IsA("TextLabel") or obj:IsA("TextBox") or obj:IsA("TextButton") then
+					coinWatchConn = obj:GetPropertyChangedSignal("Text"):Connect(check)
+				elseif obj:IsA("ValueBase") then
+					coinWatchConn = obj.Changed:Connect(check)
+				end
 			end
 			check(); task.wait(0.1)
 		end
 		coinWatchConn = disconnectConn(coinWatchConn)
 	end)
+
 	Threads.autoSpin = task.spawn(function()
 		local rem = getRemotes(5)
-		local tut, cls = rem and rem:FindFirstChild("TutorialStep"), rem and rem:FindFirstChild("Class")
+		local cls = rem and rem:FindFirstChild("Class")
 		if not cls then stopAutoSpin("Error: Remotes.Class not found"); return end
-		if tut and tut:IsA("RemoteEvent") then pcall(function() tut:FireServer("ClassesOpen") end); task.wait(0.15) end
+
 		local spins = 0
+		local currentId = tostring(player:GetAttribute("Class") or "")
 		while running and Config.AutoSpin do
 			if not hasAnyChosenClass() then stopAutoSpin("Select at least one class first!"); return end
 			if belowCost() then return end
-			spins += 1; setStatus(string.format("Spinning #%d (%s)...", spins, formatChosenClassesSummary()))
-			local ok, sp = pcall(function() return table.pack(cls:InvokeServer("Spin")) end)
+
+			spins += 1
+			setStatus(string.format("Rolling #%d (%s)...", spins, formatChosenClassesSummary()))
+
+			local ok, res = pcall(function()
+				return cls:InvokeServer("Roll", {
+					id = currentId,
+					slot = 1,
+					confirmed = false,
+				})
+			end)
+
 			if not running or not Config.AutoSpin then return end
-			if not ok then stopAutoSpin("Spin failed (invoke error)"); return end
-			if isOutOfCoinsResponse(sp) then stopAutoSpin("Stopped: Out of coins"); return end
-			local u = matchAnyChosenClass(sp)
-			if u then pcall(function() cls:InvokeServer("Choose", true) end); stopAutoSpin("Unlocked " .. u .. "!"); return end
-			task.wait(0.15)
-			if not running or not Config.AutoSpin or belowCost() then return end
-			local cok, cp = pcall(function() return table.pack(cls:InvokeServer("Choose", true)) end)
-			if not running or not Config.AutoSpin then return end
-			if cok then
-				local cu = matchAnyChosenClass(cp)
-				if cu then stopAutoSpin("Unlocked " .. cu .. "!"); return end
+			if not ok or typeof(res) ~= "table" then stopAutoSpin("Roll failed (invalid response)"); return end
+			if res.ok == false then
+				stopAutoSpin("Stopped: " .. tostring(res.reason or res.err or "Out of coins / rejected"))
+				return
 			end
+
+			if typeof(res.rolled) == "string" then
+				currentId = res.rolled
+				local matched = matchClassId(res.rolled)
+				if matched then
+					stopAutoSpin("Rolled " .. matched .. "!")
+					return
+				end
+			end
+
 			if belowCost() then return end
 			task.wait(0.25)
 		end
@@ -962,12 +994,25 @@ local function getSafeDownStandPosition(down)
 end
 local function isNearFloor(item, floor)
 	if not floor then return false end
-	local ip, fp = getWorldPosition(item), getWorldPosition(floor)
-	return ip and fp and (ip - fp).Magnitude <= TIMING.NEAR_FLOOR_DISTANCE or false
+	local ip = getWorldPosition(item)
+	local cf, sz = getBounds(floor)
+	if not ip or not cf or not sz then return false end
+	local loc = cf:PointToObjectSpace(ip)
+	local hx = math.max(0.5, (sz.X * 0.5) - 0.5)
+	local hz = math.max(0.5, (sz.Z * 0.5) - 0.5)
+	return math.abs(loc.X) <= hx and math.abs(loc.Z) <= hz and loc.Y >= -2 and loc.Y <= 12
 end
 local function getItemValue(item)
 	local v = item:GetAttribute("Value")
 	return typeof(v) == "number" and v or (typeof(v) == "string" and tonumber(v) or 0)
+end
+local function getItemSlots(item)
+	local attr = item:GetAttribute("Slots")
+	if typeof(attr) == "number" and attr > 0 then return attr end
+	local name = tostring(item.Name or "")
+	if SCRAP_SLOTS[name] then return SCRAP_SLOTS[name] end
+	local stripped = string.gsub(name, "^%a+%s+", "")
+	return SCRAP_SLOTS[stripped] or 1
 end
 local function getSortedPickups(folder)
 	local list = {}
@@ -1023,9 +1068,7 @@ local function createGenericESP(target, category, color, labelText, hasValue, fo
 			if ex.highlight then ex.highlight.Adornee, ex.highlight.FillColor, ex.highlight.OutlineColor = adorneeObj, color, color end
 			if ex.textLabel then ex.textLabel.Text, ex.textLabel.TextColor3 = labelText, color end
 			clearChams(ex)
-			if forceChams then
-				ex.chams = buildBodyChams(adorneeObj, color)
-			end
+			if forceChams then ex.chams = buildBodyChams(adorneeObj, color) end
 			return
 		end
 	end
@@ -1133,10 +1176,7 @@ local function hookBackroomsMapAndMonster()
 	if map and not hookedEspFolders[map] then
 		hookedEspFolders[map] = true
 		table.insert(connections, map:GetAttributeChangedSignal("Theme"):Connect(function()
-			if running and not isLobby then
-				scanBackroomsMonster()
-				refreshESP()
-			end
+			if running and not isLobby then scanBackroomsMonster(); refreshESP() end
 		end))
 	end
 	if m and not hookedEspFolders[m] then
@@ -1257,6 +1297,16 @@ local function handleResultsEventFired()
 end
 
 local function findProximityPrompt(inst) return inst:FindFirstChildWhichIsA("ProximityPrompt", true) end
+
+local function isQuotaMetByPrompt()
+	local down = getDown()
+	local prompt = down and findProximityPrompt(down)
+	if not prompt then return false end
+	local txt = string.upper(tostring(prompt.ActionText or ""))
+	if string.find(txt, "FILL QUOTA", 1, true) then return false end
+	return txt == "GO DOWN"
+end
+
 local function countHeldItems()
 	local n, ch, bp = 0, player.Character, player:FindFirstChild("Backpack")
 	if ch then for _, c in ipairs(ch:GetChildren()) do if c:IsA("Tool") or c:GetAttribute("Value") ~= nil or c:GetAttribute("Rarity") ~= nil then n += 1 end end end
@@ -1274,18 +1324,18 @@ local function tryPickup(item, folder)
 		local fp = (prompt and prompt.Parent and getWorldPosition(prompt.Parent)) or getWorldPosition(item)
 		local hrp = getHRP()
 		if hrp and fp then
-			if (hrp.Position - fp).Magnitude > 6 then hrp.CFrame = CFrame.new(fp + Vector3.new(0, 2.5, 0)); hrp.AssemblyLinearVelocity = Vector3.zero; RunService.Heartbeat:Wait() end
+			if (hrp.Position - fp).Magnitude > 6 then hrp.CFrame = CFrame.new(fp + Vector3.new(0, 2.5, 0)); hrp.AssemblyLinearVelocity = Vector3.zero; task.wait(0.03) end
 			lookAt(fp)
 		end
 		if prompt and fireproximityprompt then
-			local ws = os.clock(); while not prompt.Enabled and (os.clock() - ws) < 0.25 do RunService.Heartbeat:Wait() end
+			local ws = os.clock(); while not prompt.Enabled and (os.clock() - ws) < 0.25 do task.wait(0.03) end
 			local hold = prompt.HoldDuration or 0; fireproximityprompt(prompt)
-			if hold > 0 then task.wait(hold + 0.02) else RunService.Heartbeat:Wait() end
+			if hold > 0 then task.wait(hold + 0.02) else task.wait(0.03) end
 		else
 			VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game); task.wait(TIMING.HOLD_E_SECONDS); VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
 		end
 		local dl = os.clock() + 0.14
-		while os.clock() < dl do if handsFull or isItemPickedUp(item, folder) then return isItemPickedUp(item, folder) end; RunService.Heartbeat:Wait() end
+		while os.clock() < dl do if handsFull or isItemPickedUp(item, folder) then return isItemPickedUp(item, folder) end; task.wait(0.02) end
 		if attempt == 1 then task.wait(0.03) end
 	end
 	return isItemPickedUp(item, folder)
@@ -1298,11 +1348,18 @@ local function fireDropOnce()
 		if d and d:IsA("RemoteEvent") then cachedDropRemote = d end
 	end
 	if cachedDropRemote then cachedDropRemote:FireServer(); return end
-	VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Q, false, game); RunService.Heartbeat:Wait(); VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Q, false, game)
+	VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Q, false, game); task.wait(0.02); VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Q, false, game)
 end
 local function dropAllAtBackOfLift(floor)
 	local bpPos = getBackOfFloorPosition(floor)
-	if bpPos then teleportToPos(bpPos, nil); RunService.Heartbeat:Wait(); lookAtBackAndDown(); task.wait(TIMING.DROP_SETTLE_DELAY) end
+	if bpPos then
+		teleportToPos(bpPos, nil)
+		local hrp = getHRP()
+		if hrp then hrp.AssemblyLinearVelocity, hrp.AssemblyAngularVelocity = Vector3.zero, Vector3.zero end
+		task.wait(0.05)
+		lookAtBackAndDown()
+		task.wait(TIMING.DROP_SETTLE_DELAY)
+	end
 	local attempts, maxAtt = 0, getMaxSlots() + 8
 	while running and Config.AutoPlay and attempts < maxAtt do
 		local ch = player.Character
@@ -1314,7 +1371,12 @@ local function dropAllAtBackOfLift(floor)
 			if hum then hum:EquipTool(nt); task.wait(0.06) end
 		end
 		if countHeldItems() == 0 then break end
-		attempts += 1; lookAtBackAndDown(); fireDropOnce(); task.wait(TIMING.POST_DROP_SETTLE + 0.04)
+		local hrp = getHRP()
+		if hrp then hrp.AssemblyLinearVelocity = Vector3.zero end
+		attempts += 1
+		lookAtBackAndDown()
+		fireDropOnce()
+		task.wait(TIMING.POST_DROP_SETTLE + 0.05)
 	end
 	return countHeldItems() == 0
 end
@@ -1325,26 +1387,42 @@ local function startVoteHold()
 	stopVoteHold(); if not Config.AutoPlay then return end
 	Threads.voteHold = task.spawn(function()
 		flushHeldItemBeforeVote(); if not running or state ~= "vote" or not Config.AutoPlay then return end
-		local down = getDown(); if not down then return end
+		local down = getDown(); if not down then state = "farm"; return end
 		local sp, dp = getSafeDownStandPosition(down)
 		if sp and dp then teleportToPos(sp, dp) else teleportTo(down, true) end
-		RunService.Heartbeat:Wait()
+		task.wait(0.05)
 		if running and state == "vote" and Config.AutoPlay then
 			local ip = findProximityPrompt(down)
-			if ip and ip.Enabled then if fireproximityprompt then fireproximityprompt(ip) else VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game) end end
+			if ip and string.find(string.upper(tostring(ip.ActionText or "")), "FILL QUOTA", 1, true) then
+				state = "farm"; stopVoteHold(); setStatus("Quota not met yet — resuming farm"); return
+			end
+			if ip and ip.Enabled then
+				if fireproximityprompt then fireproximityprompt(ip) else VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game) end
+			end
 		end
 		while running and state == "vote" and Config.AutoPlay do
-			down = getDown(); if not down then break end
+			down = getDown(); if not down then state = "farm"; break end
+			local p = findProximityPrompt(down)
+			if p and string.find(string.upper(tostring(p.ActionText or "")), "FILL QUOTA", 1, true) then
+				state = "farm"; stopVoteHold(); setStatus("Quota not met yet — resuming farm"); break
+			end
 			local ss, cdp = getSafeDownStandPosition(down); local hrp = getHRP()
 			if hrp and ss and cdp then
 				if Vector2.new(hrp.Position.X - ss.X, hrp.Position.Z - ss.Z).Magnitude > 3.5 or (hrp.Position - cdp).Magnitude > 8 then
-					teleportToPos(ss, cdp); RunService.Heartbeat:Wait()
+					teleportToPos(ss, cdp); task.wait(0.05)
 				else lookAt(cdp) end
 			end
-			local p = findProximityPrompt(down)
 			if p and fireproximityprompt then
-				if not p.Enabled then RunService.Heartbeat:Wait() else fireproximityprompt(p); task.wait(math.max(p.HoldDuration or 0, 0.25) + 0.02) end
-			else VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game); task.wait(0.25) end
+				if p.Enabled then
+					fireproximityprompt(p)
+					task.wait(math.max(p.HoldDuration or 0, 0.25) + 0.05)
+				else
+					task.wait(0.1)
+				end
+			else
+				VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+				task.wait(0.25)
+			end
 		end
 		VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
 	end)
@@ -1454,22 +1532,45 @@ local function initInGameSystems()
 		hookEspFolder(pickups, attachItemESP)
 		if Config.EspMaster and Config.ViewItems then for _, it in ipairs(pickups:GetChildren()) do attachItemESP(it) end end
 		while running do
-			if state == "farm" and Config.AutoPlay then
-				local waiting, sec = isBuyCountdownActive()
-				if waiting then
-					setStatus("Waiting for round start (" .. tostring(sec) .. "s)..."); task.wait(0.25)
-				else
-					handsFull = false
-					local floor, maxSlots, grabbed = getFloor(), getMaxSlots(), false
-					for _, it in ipairs(getSortedPickups(pickups)) do
-						if not running or state ~= "farm" or not Config.AutoPlay or handsFull or isBuyCountdownActive() or countHeldItems() >= maxSlots then break end
-						if it.Parent and not isNearFloor(it, floor) and teleportTo(it, true) and tryPickup(it, pickups) then
-							grabbed = true; if TIMING.POST_PICKUP_DELAY > 0 then task.wait(TIMING.POST_PICKUP_DELAY) end
+			if Config.AutoPlay then
+				if (state == "waitDoors" or state == "waitSold") and not isQuotaMetByPrompt() then
+					state = "farm"
+				end
+				if state == "farm" then
+					if isQuotaMetByPrompt() then
+						state = "vote"
+						cancelThread("doorWatch")
+						startVoteHold()
+					else
+						local waiting, sec = isBuyCountdownActive()
+						if waiting then
+							setStatus("Waiting for round start (" .. tostring(sec) .. "s)..."); task.wait(0.25)
+						else
+							handsFull = false
+							local floor, maxSlots, grabbed = getFloor(), getMaxSlots(), false
+							local freeSlots = math.max(0, maxSlots - countHeldItems())
+							for _, it in ipairs(getSortedPickups(pickups)) do
+								if not running or state ~= "farm" or not Config.AutoPlay or handsFull or isBuyCountdownActive() or freeSlots <= 0 then break end
+								if it.Parent and not isNearFloor(it, floor) then
+									local needed = getItemSlots(it)
+									if needed <= freeSlots and teleportTo(it, true) and tryPickup(it, pickups) then
+										grabbed = true
+										freeSlots = math.max(0, freeSlots - needed)
+										if TIMING.POST_PICKUP_DELAY > 0 then task.wait(TIMING.POST_PICKUP_DELAY) end
+									end
+								end
+							end
+							if (handsFull or countHeldItems() > 0) and running and Config.AutoPlay then
+								dropAllAtBackOfLift(floor)
+								handsFull = false
+							elseif not grabbed then
+								task.wait(0.15)
+							end
+							task.wait(0.05)
 						end
 					end
-					if (handsFull or countHeldItems() > 0) and running and Config.AutoPlay then dropAllAtBackOfLift(floor); handsFull = false
-					elseif not grabbed then task.wait(0.15) end
-					task.wait(0.05)
+				else
+					task.wait(0.1)
 				end
 			else
 				task.wait(0.1)
@@ -1582,6 +1683,19 @@ local function createGUI()
 	local function addMultiSelectDropdown(page, txt, opts, key)
 		local cont = addRow(page, txt, UDim2.new(0.46, -12, 0, 36), true)
 		local db = newUI("TextButton", { Size = UDim2.new(0.52, -10, 0, 24), Position = UDim2.new(0.48, 0, 0, 6), BackgroundColor3 = Color3.fromRGB(44, 49, 62), Font = Enum.Font.GothamSemibold, Text = formatChosenClassesSummary() .. "  v", TextColor3 = Color3.fromRGB(235, 240, 250), TextSize = 11, TextTruncate = Enum.TextTruncate.AtEnd }, cont, 5)
+		local listFrame = newUI("ScrollingFrame", {
+			Size = UDim2.new(0.52, -10, 0, 156),
+			Position = UDim2.new(0.48, 0, 0, 34),
+			BackgroundColor3 = Color3.fromRGB(24, 27, 34),
+			BorderSizePixel = 0,
+			ScrollBarThickness = 3,
+			CanvasSize = UDim2.new(0, 0, 0, 0),
+			AutomaticCanvasSize = Enum.AutomaticSize.Y,
+			Visible = false,
+		}, cont, 5)
+		newUI("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, listFrame)
+		newUI("UIPadding", { PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 2), PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 4) }, listFrame)
+
 		local open, btns = false, {}
 		local function ref()
 			db.Text = formatChosenClassesSummary() .. (open and "  ^" or "  v")
@@ -1592,14 +1706,24 @@ local function createGUI()
 				it.btn.TextColor3 = s and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(210, 216, 230)
 			end
 		end
-		for idx, opt in ipairs(opts) do
-			local ob = newUI("TextButton", { Size = UDim2.new(0.52, -10, 0, 24), Position = UDim2.new(0.48, 0, 0, 34 + (idx - 1) * 26), Font = Enum.Font.GothamSemibold, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left, Visible = false }, cont, 4)
+		for _, opt in ipairs(opts) do
+			local ob = newUI("TextButton", { Size = UDim2.new(1, 0, 0, 24), Font = Enum.Font.GothamSemibold, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left }, listFrame, 4)
 			newUI("UIPadding", { PaddingLeft = UDim.new(0, 8) }, ob)
-			ob.MouseButton1Click:Connect(function() Config[key][opt] = not (Config[key][opt] == true); saveConfig(); ref(); setStatus("Target classes: " .. formatChosenClassesSummary()) end)
+			ob.MouseButton1Click:Connect(function()
+				Config[key][opt] = not (Config[key][opt] == true)
+				saveConfig()
+				ref()
+				setStatus("Target classes: " .. formatChosenClassesSummary())
+			end)
 			table.insert(btns, { opt = opt, btn = ob })
 		end
 		ref()
-		db.MouseButton1Click:Connect(function() open = not open; ref(); cont.Size = open and UDim2.new(1, 0, 0, 38 + (#opts * 26)) or UDim2.new(1, 0, 0, 36); for _, it in ipairs(btns) do it.btn.Visible = open end end)
+		db.MouseButton1Click:Connect(function()
+			open = not open
+			ref()
+			listFrame.Visible = open
+			cont.Size = open and UDim2.new(1, 0, 0, 196) or UDim2.new(1, 0, 0, 36)
+		end)
 	end
 	local function addNoclipToggle(tab)
 		addToggle(tab, isMobile and "Noclip" or "Noclip (G)", "NoclipEnabled", function(on)
@@ -1624,34 +1748,50 @@ local function createGUI()
 		if not isMobile then addKeybindRow(mainTab, "GUI Toggle Key", "ToggleGuiKey") end
 		addToggle(mainTab, "Remove Microtransactions", "RemoveMicrotransactions", nil, true)
 		addToggle(mainTab, "Auto Play", "AutoPlay", function(on)
-			if on then setStatus("Auto Play enabled"); if state == "vote" then startVoteHold() elseif state == "escape" then startEscapeWatch() end
-			else stopVoteHold(); cancelThread("escapeWatch"); setStatus("Auto Play paused") end
+			stopVoteHold()
+			cancelThread("escapeWatch")
+			cancelThread("doorWatch")
+			handsFull = false
+			state = "farm"
+			setStatus(on and "Auto Play enabled (farming)" or "Auto Play paused")
 		end)
 		addToggle(mainTab, "Auto Restart", "AutoRestart", function(on) setStatus(on and "Auto Restart enabled" or "Auto Restart disabled") end)
 		newUI("TextLabel", { Size = UDim2.new(1, -8, 0, 16), BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, Text = "  Highly recommended to enable only when solo.", TextColor3 = Color3.fromRGB(235, 190, 95), TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left }, mainTab)
-		local visTab = addTab("Visuals")
-		for _, e in ipairs({ { "Master switch", "EspMaster" }, { "View Items", "ViewItems" }, { "View Lucky Blocks", "ViewLuckyBlocks" }, { "View Cats", "ViewCats" }, { "View Anomalies", "ViewAnomalies" }, { "View Players", "ViewPlayers" } }) do
-			addToggle(visTab, e[1], e[2], refreshESP)
-		end
+
+		local espTab = addTab("ESP")
+		addToggle(espTab, "Enable ESP", "EspMaster", refreshESP)
+		addToggle(espTab, "Items", "ViewItems", refreshESP)
+		addToggle(espTab, "Lucky Blocks", "ViewLuckyBlocks", refreshESP)
+		addToggle(espTab, "Cats", "ViewCats", refreshESP)
+		addToggle(espTab, "Anomalies", "ViewAnomalies", refreshESP)
+		addToggle(espTab, "Players", "ViewPlayers", refreshESP)
+
 		local funTab = addTab("Fun")
 		addNoclipToggle(funTab)
-		addToggle(funTab, "Fullbright", "Fullbright", function(on) if on then enableFullbright(); setStatus("Fullbright enabled") else disableFullbright(); setStatus("Fullbright disabled") end end)
-		addToggle(funTab, "Infinite Stamina", "InfiniteStamina", function(on) if on then enableInfiniteStamina(); setStatus("Infinite Stamina enabled") else disableInfiniteStamina(); setStatus("Infinite Stamina disabled") end end)
+		addToggle(funTab, "Fullbright", "Fullbright", function(on) if on then enableFullbright() else disableFullbright() end end)
+		addToggle(funTab, "Infinite Stamina", "InfiniteStamina", function(on) if on then enableInfiniteStamina() else disableInfiniteStamina() end end)
 	end
 end
 
-table.insert(connections, player.CharacterAdded:Connect(clearNoclipConstraints))
 table.insert(connections, UserInputService.InputBegan:Connect(function(inp, gp)
-	if bindingToggleKey or isMobile or inp.UserInputType ~= Enum.UserInputType.Keyboard then return end
-	if inp.KeyCode == C.KILL_KEY then cleanup(false)
-	elseif not gp and inp.KeyCode == resolveKeyCode(Config.ToggleGuiKey) then setGuiVisible(not guiVisible)
-	elseif not gp and inp.KeyCode == C.NOCLIP_KEY and Config.NoclipEnabled then
+	if not running or bindingToggleKey or inp.UserInputType ~= Enum.UserInputType.Keyboard then return end
+	if inp.KeyCode == C.KILL_KEY then cleanup(false); return end
+	if gp or UserInputService:GetFocusedTextBox() then return end
+	if inp.KeyCode == resolveKeyCode(Config.ToggleGuiKey) then
+		setGuiVisible(not guiVisible)
+	elseif inp.KeyCode == C.NOCLIP_KEY and Config.NoclipEnabled then
 		if Fun.noclipActive then disableNoclipMode(); setStatus("Noclip: OFF") else enableNoclipMode(); setStatus("Noclip: ON") end
 	end
 end))
-if not isMobile then table.insert(connections, RunService.RenderStepped:Connect(function() if running and not isLobby and guiVisible then forceRobloxCursorOnTop() end end)) end
+
+if not isMobile and not isLobby then
+	table.insert(connections, RunService.RenderStepped:Connect(function()
+		if running and guiVisible and UI.topCursor then
+			local pos = UserInputService:GetMouseLocation()
+			UI.topCursor.Position = UDim2.fromOffset(pos.X, pos.Y)
+		end
+	end))
+end
 
 createGUI()
-setGuiVisible(true)
 if not isLobby then initInGameSystems() end
-print(isMobile and "[dudeDX] Tell a Trusted Adult Mobile GUI loaded" or ("[dudeDX] Tell a Trusted Adult GUI loaded (" .. tostring(Config.ToggleGuiKey) .. " toggles GUI, Delete wipes script)"))
